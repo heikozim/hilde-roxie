@@ -1,0 +1,2 @@
+# Whole reads that stay, each with its reason (Wolly scripts/check-query-plan.py).
+function Roxie.Outbox.waiting roxie_outbox -- counts the batches still to send; the sender empties the queue as they go out

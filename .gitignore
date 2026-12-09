@@ -1,0 +1,11 @@
+_run/
+._*
+.DS_Store
+csrf.key
+pseudonym.key
+roxie.db
+access.log
+audit.log
+known-passwords.txt
+rambo.conf
+rambo-secret

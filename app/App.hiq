@@ -1,0 +1,3276 @@
+--
+-- Part of ROXIE, a log collector on Wolly.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- The handlers open the database for each request, as Wolly's examples
+-- do: a handler of Standard.FcgiServer is a plain function.  Every page
+-- but the style sheet, the form to log in and /ingest asks for a session;
+-- /ingest asks for a token (Roxie.Ingest).
+import Standard.String (
+    String,
+    destroyString,
+    asSpan,
+    fromSpan
+);
+import Standard.StringBuilder (
+    StringBuilder,
+    makeStringBuilder,
+    writeByte,
+    writeString,
+    finalize
+);
+import Standard.Text (
+    substring,
+    startsWith,
+    equal,
+    parseInt,
+    bytesToHex
+);
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    insertBack,
+    removeFirst,
+    length as bufferLength,
+    nth,
+    nthRef,
+    destroyFree,
+    destroyEmpty
+);
+import Standard.Time (
+    wallNanos,
+    monotonicNanos
+);
+import Standard.Database (
+    Database,
+    Writing,
+    DbError,
+    Transaction,
+    closeDatabase,
+    begin,
+    commit,
+    isBusy,
+    noValues,
+    start as startStatement,
+    advance,
+    finish as finishStatement,
+    execute
+);
+import Standard.Database.Sqlite (
+    openSqlite
+);
+import Standard.Task (
+    sleepFor
+);
+import Standard.File (
+    FileDescriptor,
+    openRead,
+    readAll,
+    closeFile,
+    statusOf,
+    FileFound,
+    FileMissing,
+    FileUnreadable,
+    FileStatus,
+    sameKind,
+    kind_regular,
+    kind_other
+);
+import Standard.Log (
+    Log,
+    Entry,
+    Info,
+    Warning,
+    TextLines,
+    JsonLines,
+    makeEntry,
+    addText,
+    addInteger,
+    writeEntry,
+    logToError,
+    logToFile,
+    logToNothing,
+    closeLog
+);
+import Standard.Signal (
+    Signals,
+    Wanted,
+    watchSignals,
+    waitSignal,
+    shutdownRequested,
+    stopWatching
+);
+import Standard.FcgiServer (
+    Request,
+    Turn,
+    Served,
+    Limits,
+    defaultLimits,
+    requestParam,
+    destroyRequest
+);
+import Wolly.Request (
+    formValue,
+    query,
+    requestMethod,
+    requestPath
+);
+import Wolly.Response (
+    Response,
+    makeResponse,
+    addHeader,
+    finish,
+    withHeader,
+    decimalText
+);
+import Wolly.Router (
+    routeParam,
+    matches
+);
+import Wolly.Middleware (
+    securityHeaders
+);
+import Wolly.Server (
+    Outcome,
+    Stopped,
+    NoSocket,
+    NotStarted,
+    serveWith
+);
+import Wolly.Secret (
+    readKey,
+    makeKey
+);
+import Wolly.Guard (
+    formToken,
+    changeAllowed
+);
+import Wolly.Pseudonym (
+    pseudonym
+);
+import Wolly.Auth (
+    AuthError,
+    prepareAuth,
+    addUser,
+    logout,
+    visitorSession,
+    sessionUser,
+    sessionToken,
+    withSessionCookie,
+    withoutSessionCookie,
+    externalLogin,
+    isUserName
+);
+import Wolly.Rambo (
+    RamboConfig,
+    RamboStart,
+    RamboPending,
+    RamboTokens,
+    RamboError,
+    destroyRamboConfig,
+    reauthSeconds,
+    beginLogin,
+    destroyRamboError,
+    exchangeCode,
+    fetchJwks,
+    verifiedPayload,
+    idTokenProblem,
+    claimText,
+    prepareRambo,
+    keepPending,
+    takePending,
+    keepIdToken,
+    takeIdToken,
+    logoutForm,
+    logoutPolicy
+);
+import Roxie.Sign (
+    readSignConfig,
+    signedOutUri,
+    prepareSign,
+    bindSub,
+    userOfSub,
+    unbindUser
+);
+import Standard.Libcrypto (
+    randomBytes
+);
+import Wolly.Bearer (
+    issueToken,
+    revokeTokens
+);
+import Standard.Htmx (
+    requestVariable,
+    isHtmxRequest,
+    scriptResponse
+);
+import Wolly.Lap (
+    Lap,
+    startLap,
+    millisBetween,
+    isSlowRequest,
+    isSlowPart
+);
+import Wolly.Dashboard (
+    Panel,
+    Live,
+    DashboardFailure,
+    findPanel,
+    livePanelFragment,
+    liveDashboardPage
+);
+import Roxie.Wire (
+    mostBatchBytes
+);
+import Roxie.Ingest (
+    PruneReport,
+    RelevelPart,
+    prepareIngest,
+    answerIngest,
+    pruneBefore,
+    relevelAfter
+);
+import Roxie.Web (
+    roxiePanels,
+    hostsPanel,
+    dashboardTop,
+    searchPage,
+    helpPage,
+    footer,
+    withFooter
+);
+import Roxie.Find (
+    Answer,
+    defaultShown,
+    answerQuery,
+    storageAnswer
+);
+import Roxie.Version (
+    versionNumber
+);
+import Roxie.Reader (
+    readerOwner,
+    answerReader
+);
+import Wolly.Net (
+    validHostname
+);
+import Wolly.AuditLog (
+    prune as pruneAuditLog
+);
+import Standard.Arguments (
+    Command,
+    makeCommand,
+    destroyCommand,
+    setVersion,
+    setCopyright,
+    setFullVersion,
+    setInfo,
+    addVerbose,
+    addJson,
+    addSandbox,
+    addSocket,
+    addCompletion,
+    addManual,
+    option,
+    addWhole,
+    addText as addCommandText,
+    addPositional,
+    addSubcommand,
+    FlagKey,
+    WholeKey,
+    TextKey,
+    PathKey,
+    PositionalKey,
+    SubcommandKey,
+    Outcome as ArgumentOutcome,
+    Run,
+    Help,
+    Version,
+    Matches,
+    ArgumentError,
+    processArguments,
+    destroyArguments,
+    parse,
+    destroyMatches,
+    describeError,
+    destroyError,
+    flagCount,
+    wholeOf,
+    textOf,
+    pathOf,
+    positionalOf,
+    positionalCount,
+    positionalAt,
+    chosen
+);
+import Standard.About (
+    fullVersion,
+    info
+);
+import Standard.Paths (
+    Service,
+    UserTool,
+    SocketFile,
+    choosePath
+);
+import Standard.Doctor (
+    Checkup,
+    makeCheckup,
+    addResult,
+    runCheckup,
+    destroyCheckup
+);
+import Standard.Sandbox (
+    Report,
+    applyPolicy,
+    reportApplied,
+    describeReport,
+    queryNoNewPrivileges,
+    querySeccomp
+);
+import Standard.IO (
+    TerminalCapability,
+    acquireTerminal,
+    releaseTerminal
+);
+import Standard.IO.Terminal (
+    StandardError,
+    acquireError,
+    releaseError,
+    writeErrorText
+);
+import Roxie.Config (
+    ConfigError,
+    AgentConfig,
+    readConfig,
+    destroyConfig,
+    configProblemName
+);
+import Roxie.Outbox (
+    prepareOutbox,
+    startNumbersAt
+);
+import Roxie.Agent (
+    RoundReport,
+    Tally,
+    movedAnything,
+    freshTally,
+    counted,
+    dueAt,
+    readToken,
+    round
+);
+import Standard.Calendar (
+    Zone,
+    ZoneFailure,
+    localZone,
+    utcZone,
+    destroyZone
+);
+import Roxie.Confine (
+    agentPolicy
+);
+
+module body Roxie.App is
+    constant database_path: Span[Nat8, Static] := "roxie.db";
+    -- The random bytes of a request id: 16, 32 hex digits.
+    constant request_id_bytes: Index := 16;
+    constant key_path: Span[Nat8, Static] := "csrf.key";
+    constant pseudonym_key_path: Span[Nat8, Static] := "pseudonym.key";
+    constant audit_path: Span[Nat8, Static] := "audit.log";
+    constant access_path: Span[Nat8, Static] := "access.log";
+    constant known_passwords_path: Span[Nat8, Static] := "known-passwords.txt";
+    constant socket_path: Span[Nat8, Static] := "roxie.sock";
+    -- script-src and connect-src for htmx: its script from
+    -- /htmx.min.js, and the fragments it asks for.
+    constant page_policy: Span[Nat8, Static] := "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'";
+    -- The script of htmx in the working directory, put there by the
+    -- operator; without it /htmx.min.js answers 404 and the
+    -- dashboard loads itself again as a whole.
+    constant htmx_path: Span[Nat8, Static] := "htmx.min.js";
+    -- The page that turns the second factor on shows its QR code as a
+    -- data URI; the other pages show the icons of ROXIE, files of the
+    -- site, and no other image.
+    constant totp_policy: Span[Nat8, Static] := "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'";
+    constant refresh_seconds: Int64 := 60;
+    -- The pause between two steps of roxie relevel, in ms.
+    constant relevel_pause: Nat32 := 200;
+
+    -- How the dashboard keeps itself fresh: each panel asks for
+    -- /panel/<name> every minute (Wolly.Dashboard of Wolly).
+    function live(): Live is
+        return Live(base => "/panel/", script => "/htmx.min.js", every => refresh_seconds);
+    end;
+    constant config_most: Index := 65536;
+
+    function now(): Int64 is
+        let ten9: Nat64 := 1000000000;
+        case toInt64(wallNanos() / ten9) of
+            when Some(value as seconds: Int64) do
+                return seconds;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    generic [A: Region, B: Region]
+    function sameWord(a: Span[Nat8, A], b: Span[Nat8, B]): Bool is
+        if spanLength(a) /= spanLength(b) then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < spanLength(a) do
+            if a[i] /= b[i] then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    ---
+    --- Answers
+    ---
+
+    function guarded(status: Nat16, content_type: Span[Nat8, Static]): Response is
+        let cached: Response := addHeader(makeResponse(status, content_type), "Cache-Control", "no-store");
+        return addHeader(cached, "Content-Security-Policy", page_policy);
+    end;
+
+    function plain(status: Nat16, text: Span[Nat8, Static]): String is
+        return finish(guarded(status, "text/plain; charset=utf-8"), text);
+    end;
+
+    function redirect(target: Span[Nat8, Static]): String is
+        return finish(addHeader(guarded(303, "text/plain; charset=utf-8"), "Location", target), "see other\n");
+    end;
+
+    -- An answer of HTML; a whole page gets the foot of ROXIE before its
+    -- </body>, a panel goes as it is.
+    generic [B: Region]
+    function html(status: Nat16, page: Span[Nat8, B]): String is
+        let foot: String := footer();
+        let whole: String := withFooter(page, asSpan(&foot));
+        destroyString(foot);
+        let output: String := finish(guarded(status, "text/html; charset=utf-8"), asSpan(&whole));
+        destroyString(whole);
+        return output;
+    end;
+
+    -- The pseudonym of the client the web server names; unknown without
+    -- the key.
+    -- An answer of HTML whose page holds a note that the panels of the
+    -- hosts could not be read, for the page to answer 500 as it did.
+    constant hosts_problem: Span[Nat8, Static] := "<p class=\"roxie-problem\">The panels of the hosts could not be read.</p>";
+
+    generic [R: Region]
+    function client(request: &[Request, R]): String is
+        case requestParam(request, "REMOTE_ADDR") of
+            when Some(value as address: String) do
+                case readKey(pseudonym_key_path) of
+                    when Some(value as key: String) do
+                        let made: Option[String] := pseudonym(asSpan(&key), asSpan(&address));
+                        destroyString(key);
+                        destroyString(address);
+                        case made of
+                            when Some(value as named: String) do
+                                return named;
+                            when None do
+                                return fromSpan("unknown");
+                        end case;
+                    when None do
+                        destroyString(address);
+                        return fromSpan("unknown");
+                end case;
+            when None do
+                return fromSpan("unknown");
+        end case;
+    end;
+
+    -- The form token of the session of token, empty without the key.
+    generic [T: Region]
+    function tokenForForm(token: Span[Nat8, T]): String is
+        case readKey(key_path) of
+            when Some(value as key: String) do
+                case formToken(asSpan(&key), token) of
+                    when Some(value as csrf: String) do
+                        destroyString(key);
+                        return csrf;
+                    when None do
+                        destroyString(key);
+                        return fromSpan("");
+                end case;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    -- Whether request may change something in the session of token.
+    generic [R: Region, T: Region]
+    function allowed(request: &[Request, R], token: Span[Nat8, T]): Bool is
+        case readKey(key_path) of
+            when Some(value as key: String) do
+                let taken: Bool := changeAllowed(request, asSpan(&key), token);
+                destroyString(key);
+                return taken;
+            when None do
+                return false;
+        end case;
+    end;
+
+    generic [R: Region]
+    function field(request: &[Request, R], name: Span[Nat8, Static]): String is
+        case formValue(request, name) of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    ---
+    --- Pages behind a session
+    ---
+
+    -- A page of the collector, as the route set and the session handlers
+    -- name it: the request, the token of its session and the database.
+    union Page: Free is
+        case Home;
+        case Search;
+        case HelpPage;
+        case PanelPart;
+        case Htmx;
+        case Start;
+        case Callback;
+        case Out;
+        case Logout;
+        case Ingest;
+        case Query;
+    end;
+
+    -- The answer of page for a user with the session token.  caches keeps
+    -- the panels of the hosts and the lap of the request; the store hands
+    -- back whether one of its writes failed, for a refresh of the cached
+    -- panels the next time.
+    generic [T: Region, R: Region, Q: Region, G: Region]
+    function pageFor(db: &![Database[Writing], R], caches: &![Caches, G], request: &[Request, Q], token: Span[Nat8, T], page: Page): String is
+        let csrf: String := tokenForForm(token);
+        case page of
+            when Home do
+                let head: String := dashboardTop("", asSpan(&csrf));
+                destroyString(csrf);
+                --: the panels of the hosts after the search field.
+                let hosts: Either[DbError, String] := cachedHosts(&~db, &~caches, now());
+                var both: StringBuilder := makeStringBuilder();
+                writeString(&!both, asSpan(&head));
+                destroyString(head);
+                case hosts of
+                    when Right(right as part: String) do
+                        writeString(&!both, asSpan(&part));
+                        destroyString(part);
+                    when Left(left as error: DbError) do
+                        storageNote("/ the panels of the hosts", error.code);
+                        writeString(&!both, hosts_problem);
+                end case;
+                let top: String := finalize(both);
+                let panels: Buffer[Panel] := roxiePanels();
+                let made: Either[DashboardFailure, String] := liveDashboardPage(&~db, &panels, "ROXIE", "/style.css", asSpan(&top),
+                                                                             now(), live());
+                destroyFree(panels);
+                destroyString(top);
+                endPart(&~caches, "query");
+                case made of
+                    when Right(right as text: String) do
+                        let output: String := html(200, asSpan(&text));
+                        destroyString(text);
+                        endPart(&~caches, "render");
+                        return output;
+                    when Left(left as failure: DashboardFailure) do
+                        dashboardNote("/", failure);
+                        return plain(500, "internal server error\n");
+                end case;
+            when Search do
+                let text: String := orEmpty(query(request, "q"));
+                let offset: Int64 := offsetOf(request);
+                let made: Either[DbError, String] := searchPageFor(&~db, &~caches, asSpan(&text), offset, asSpan(&csrf));
+                destroyString(text);
+                destroyString(csrf);
+                endPart(&~caches, "query");
+                case made of
+                    when Right(right as searched: String) do
+                        let output: String := html(200, asSpan(&searched));
+                        destroyString(searched);
+                        endPart(&~caches, "render");
+                        return output;
+                    when Left(left as error: DbError) do
+                        storageNote("/search", error.code);
+                        return plain(500, "internal server error\n");
+                end case;
+            when HelpPage do
+                let made: String := helpPage(now(), asSpan(&csrf));
+                destroyString(csrf);
+                let output: String := html(200, asSpan(&made));
+                destroyString(made);
+                endPart(&~caches, "render");
+                return output;
+            when PanelPart do
+                destroyString(csrf);
+                let name: String := orEmpty(routeParam(request, "/panel/:name", "name"));
+                if sameWord(asSpan(&name), "hosts") then
+                    destroyString(name);
+                    case cachedHosts(&~db, &~caches, now()) of
+                        when Right(right as part: String) do
+                            let output: String := html(200, asSpan(&part));
+                            destroyString(part);
+                            endPart(&~caches, "render");
+                            return output;
+                        when Left(left as error: DbError) do
+                            storageNote("/panel/hosts", error.code);
+                            return plain(500, "internal server error\n");
+                    end case;
+                end if;
+                let panels: Buffer[Panel] := roxiePanels();
+                let found: Option[Panel] := findPanel(&panels, asSpan(&name));
+                destroyFree(panels);
+                case found of
+                    when Some(value as panel: Panel) do
+                        case livePanelFragment(&~db, panel, now(), live()) of
+                            when Right(right as part: String) do
+                                destroyString(name);
+                                let output: String := html(200, asSpan(&part));
+                                destroyString(part);
+                                endPart(&~caches, "query");
+                                return output;
+                            when Left(left as error: DbError) do
+                                var where: StringBuilder := makeStringBuilder();
+                                writeString(&!where, "/panel/");
+                                writeString(&!where, asSpan(&name));
+                                destroyString(name);
+                                let text: String := finalize(where);
+                                storageNote(asSpan(&text), error.code);
+                                destroyString(text);
+                                return plain(500, "internal server error\n");
+                        end case;
+                    when None do
+                        destroyString(name);
+                        return plain(404, "no such panel\n");
+                end case;
+            when Htmx do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Start do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Callback do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Out do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Logout do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Ingest do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+            when Query do
+                destroyString(csrf);
+                return plain(500, "internal server error\n");
+        end case;
+    end;
+
+    -- roxie.db of the working directory, opened and tuned.  The open reads
+    -- the schema once and does not wait (Hilde's SQLCipher binding), so a
+    -- store whose WAL another connection is rebuilding answers
+    -- SQLITE_BUSY_RECOVERY (261) at once: five panels asked together met it
+    --.  A busy store is opened again every 10 ms, at most
+    -- 500 times, as Hilde's switch to WAL waits.  The process keeps the
+    -- connection it gets here (handleSite), so the key derivation and the
+    -- schema read are paid once and not on every request.
+    function openStore(): Either[DbError, Database[Writing]] is
+        var tries: Int32 := 0;
+        while true do
+            case openSqlite(database_path) of
+                when Right(right as opened: Database[Writing]) do
+                    var db: Database[Writing] := opened;
+                    tuneStore(&!db);
+                    return Right(right => db);
+                when Left(left as error: DbError) do
+                    if (not isBusy(error)) or (tries >= 500) then
+                        return Left(left => error);
+                    end if;
+                    sleepFor(10);
+                    tries := tries + 1;
+            end case;
+        end while;
+    end;
+
+    -- The PRAGMAs after the key: 64 MiB of page cache, temp tables in
+    -- memory, and a memory map where SQLCipher allows one.  A PRAGMA that
+    -- fails is no error of the store (mmap_size is a hint the cipher may
+    -- refuse), so the result is not looked at.
+    generic [R: Region]
+    function tuneStore(db: &![Database[Writing], R]): Unit is
+        case execute(&~db, tune_cache, noValues()) of
+            when Right(right as count: Nat64) do
+                skip;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        case execute(&~db, tune_temp, noValues()) of
+            when Right(right as count: Nat64) do
+                skip;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        case execute(&~db, tune_mmap, noValues()) of
+            when Right(right as count: Nat64) do
+                skip;
+            when Left(left as error: DbError) do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Whether the kept connection still answers: a statement that reads
+    -- no table.  A connection that does not is closed and opened again by
+    -- handleSite.
+    generic [R: Region]
+    function healthy(db: &![Database[Writing], R]): Bool is
+        case execute(&~db, alive_sql, noValues()) of
+            when Right(right as count: Nat64) do
+                return true;
+            when Left(left as error: DbError) do
+                return false;
+        end case;
+    end;
+
+    ---
+    --- The state of the process
+    ---
+
+    -- The store is opened once and kept: the SQLCipher key derivation, the
+    -- schema read and a warm page cache of 64 MiB per connection were paid
+    -- on every request before (measured: GET / 190-520 ms, the
+    -- sign-in chain 836-931 ms).  A connection that fails is reopened, and
+    -- the reopen is the only time the store is opened again.
+    --
+    -- The caches beside it are the process's own, as Wolly.Lap's slow
+    -- notes are: the JWKS of RAMBO for an hour (or until an ID token names
+    -- a key the set does not hold), the panels of the hosts for a minute
+    -- (so GET / counts nothing over the window), and the lap of the
+    -- request being served.
+    constant hosts_cache_seconds: Int64 := 60;
+    constant jwks_cache_seconds: Int64 := 3600;
+
+    -- SQLite's page cache of one connection: 64 MiB, temp tables in
+    -- memory, and a memory map where SQLCipher allows one.  Set on every
+    -- open, after the key.
+    constant tune_cache: Span[Nat8, Static] := "PRAGMA cache_size = -65536";
+    constant tune_temp: Span[Nat8, Static] := "PRAGMA temp_store = MEMORY";
+    constant tune_mmap: Span[Nat8, Static] := "PRAGMA mmap_size = 268435456";
+    -- Whether a connection still answers: "SELECT 1" reads no table at all,
+    -- it only has the engine answer, so a health check costs nothing and
+    -- touches no row.
+    constant alive_sql: Span[Nat8, Static] := "SELECT 1";
+
+    -- The process's caches, the lap of the request being served and its
+    -- access line's parts.
+    record Caches: Linear is
+        -- The log Wolly.Query takes for its own per-part lap.  It writes
+        -- nothing: ROXIE measures the query as a whole part (endPart
+        -- "query") and writes its slow notes to standard output through
+        -- noteLine, so a slow query is in the journal once.
+        log: Log;
+        access: Log;
+        lap: Lap;
+        -- The path, the method and the client of the request being served,
+        -- for the notes of its parts and for its access line.
+        path: Buffer[String];
+        verb: Buffer[String];
+        client: Buffer[String];
+        -- The panels of the hosts, rendered, and when: a minute of life.
+        hosts: Buffer[String];
+        hosts_at: Int64;
+        -- RAMBO's key set and when it was fetched: an hour of life.
+        jwks: Buffer[String];
+        jwks_at: Int64;
+    end;
+
+    -- What a handler is given: the store of the process, opened when it was
+    -- not there yet, and the caches beside it.
+    record Site: Linear is
+        store: Option[Database[Writing]];
+        caches: Caches;
+    end;
+
+    function emptyCell(): Buffer[String] is
+        return allocateEmpty();
+    end;
+
+    function makeCaches(): Caches is
+        return Caches(log => logToNothing(), access => accessLog(), lap => startLap(), path => emptyCell(),
+                      verb => emptyCell(), client => emptyCell(), hosts => emptyCell(), hosts_at => 0,
+                      jwks => emptyCell(), jwks_at => 0);
+    end;
+
+    -- The log of the access lines, appended to access.log; a log that
+    -- writes nothing when the file cannot be opened (as before, when a
+    -- request was served without an access line).
+    function accessLog(): Log is
+        case logToFile(access_path, Info(), JsonLines()) of
+            when Some(value as opened: Log) do
+                return opened;
+            when None do
+                return logToNothing();
+        end case;
+    end;
+
+    -- The monotonic clock in nanoseconds, 0 where the build has none (then
+    -- Wolly.Lap's millisBetween reads 0 everywhere and nothing is slow).
+    function monotonicNow(): Nat64 is
+        case monotonicNanos() of
+            when Some(value as at: Nat64) do
+                return at;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The text of a cell of one string, or None when the cell is empty.
+    generic [R: Region]
+    function cellGet(cell: &[Buffer[String], R]): Option[String] is
+        if bufferLength(cell) > 0 then
+            let at: &[String, R] := nthRef(cell, 0);
+            return Some(value => fromSpan(asSpan(at)));
+        end if;
+        return None();
+    end;
+
+    -- The cell holds text in place of what it held.
+    generic [R: Region]
+    function cellPut(cell: &![Buffer[String], R], text: String): Unit is
+        while bufferLength(&~cell) > 0 do
+            let old: String := removeFirst(&~cell);
+            destroyString(old);
+        end while;
+        insertBack(&~cell, text);
+        return nil;
+    end;
+
+    -- The path of request, or "-" when it has none.  pathText is
+    -- separate from Standard.Arguments.pathOf, which reads a Matches.
+    generic [R: Region]
+    function pathText(request: &[Request, R]): String is
+        case requestPath(request) of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("-");
+        end case;
+    end;
+
+    -- The lap begins, and the path of the request is kept for the notes of
+    -- its parts.
+    generic [R: Region, P: Region]
+    function startRequest(caches: &![Caches, R], request: &[Request, P]): Unit is
+        caches->lap := startLap();
+        let path: String := pathText(request);
+        putPath(&~caches, path);
+        let verb: String := methodText(request);
+        putVerb(&~caches, verb);
+        let client_name: String := clientText(request);
+        putClient(&~caches, client_name);
+        return nil;
+    end;
+
+    -- The cell of the path of the request being served holds text.
+    generic [R: Region]
+    function putPath(caches: &![Caches, R], text: String): Unit is
+        let cell: &![Buffer[String], R] := &!(caches->path);
+        cellPut(cell, text);
+        return nil;
+    end;
+
+    -- The cell of the method of the request being served holds text.
+    generic [R: Region]
+    function putVerb(caches: &![Caches, R], text: String): Unit is
+        let cell: &![Buffer[String], R] := &!(caches->verb);
+        cellPut(cell, text);
+        return nil;
+    end;
+
+    -- The cell of the client of the request being served holds text.
+    generic [R: Region]
+    function putClient(caches: &![Caches, R], text: String): Unit is
+        let cell: &![Buffer[String], R] := &!(caches->client);
+        cellPut(cell, text);
+        return nil;
+    end;
+
+    -- The method of request, or "-" when it has none.
+    generic [R: Region]
+    function methodText(request: &[Request, R]): String is
+        case requestMethod(request) of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("-");
+        end case;
+    end;
+
+    -- The client the web server names, or "-" when it names none.
+    generic [R: Region]
+    function clientText(request: &[Request, R]): String is
+        case requestParam(request, "REMOTE_ADDR") of
+            when Some(value as found: String) do
+                return found;
+            when None do
+                return fromSpan("-");
+        end case;
+    end;
+
+    -- A new id for one request: 16 random bytes as 32 hex digits, "-"
+    -- when the system gives no random bytes (Wolly.Middleware's own).
+    function newRequestId(): String is
+        case randomBytes(request_id_bytes) of
+            when Some(value as raw: String) do
+                let id: String := bytesToHex(asSpan(&raw));
+                destroyString(raw);
+                return id;
+            when None do
+                return fromSpan("-");
+        end case;
+    end;
+
+    -- Whether verb is one of the seven a web application answers.
+    generic [V: Region]
+    function knownMethod(verb: Span[Nat8, V]): Bool is
+        let reading: Bool := (equal(verb, "GET") or equal(verb, "HEAD")) or equal(verb, "OPTIONS");
+        let writing: Bool := ((equal(verb, "POST") or equal(verb, "PUT")) or equal(verb, "PATCH")) or equal(verb, "DELETE");
+        return reading or writing;
+    end;
+
+    -- The status an answer begins with, 0 when it begins with none.
+    generic [O: Region]
+    function answerStatus(output: Span[Nat8, O]): Int64 is
+        if startsWith(output, "Status: ") and (spanLength(output) >= 11) then
+            case parseInt(substring(output, 8, 11)) of
+                when Some(value as status: Int64) do
+                    return status;
+                when None do
+                    return 0;
+            end case;
+        else
+            return 0;
+        end if;
+    end;
+
+    -- A line to standard output, the journal of roxie.service: the path of
+    -- the request being served from the cell.
+    generic [R: Region]
+    function noteLine(caches: &![Caches, R], kind: Span[Nat8, Static], part: Span[Nat8, Static],
+                      millis: Int64): Unit is
+        print("roxie: ");
+        print(kind);
+        print(" path=");
+        let path: String := pathOfCaches(&~caches);
+        print(asSpan(&path));
+        destroyString(path);
+        if spanLength(part) > 0 then
+            print(" part=");
+            print(part);
+        end if;
+        print(" ms=");
+        printLn(millis);
+        return nil;
+    end;
+
+    -- Ends the part of the page called part: a line "slow page part" when
+    -- it took more than 100 ms (Wolly.Lap.isSlowPart), and the lap goes on
+    -- from here.
+    generic [R: Region]
+    function endPart(caches: &![Caches, R], part: Span[Nat8, Static]): Unit is
+        let begun: Lap := caches->lap;
+        let at: Nat64 := monotonicNow();
+        let millis: Int64 := millisBetween(begun.last, at);
+        if isSlowPart(millis) then
+            noteLine(&~caches, "slow page part", part, millis);
+        end if;
+        caches->lap := Lap(started => begun.started, last => at);
+        return nil;
+    end;
+
+    -- Ends the request: a line "slow request" when it took 250 ms or more
+    -- (Wolly.Lap.isSlowRequest), and the access line of the request (as
+    -- Wolly.Middleware.dispatchLogged wrote it); the milliseconds of the
+    -- whole request.
+    generic [R: Region, D: Region]
+    function endRequest(caches: &![Caches, R], status: Int64, request_id: Span[Nat8, D]): Int64 is
+        let begun: Lap := caches->lap;
+        let millis: Int64 := millisBetween(begun.started, monotonicNow());
+        if isSlowRequest(millis) then
+            noteLine(&~caches, "slow request", "", millis);
+        end if;
+        accessLine(&~caches, status, millis, request_id);
+        return millis;
+    end;
+
+    -- One line "request" to access.log: method, path, client, status, ms
+    -- and the request id, as Wolly.Middleware.dispatchLogged writes it.
+    generic [R: Region, I: Region]
+    function accessLine(caches: &![Caches, R], status: Int64, millis: Int64, request_id: Span[Nat8, I]): Unit is
+        let verb: String := verbOfCaches(&~caches);
+        let path: String := pathOfCaches(&~caches);
+        let client_name: String := clientOfCaches(&~caches);
+        let named: Entry := addText(addText(addText(makeEntry(Info(), "request"), "method", asSpan(&verb)), "path", asSpan(&path)), "client", asSpan(&client_name));
+        let counted: Entry := addInteger(addInteger(named, "status", status), "ms", millis);
+        let access: &![Log, R] := &!(caches->access);
+        let written: Bool := writeEntry(access, addText(counted, "request_id", request_id));
+        destroyString(verb);
+        destroyString(path);
+        destroyString(client_name);
+        return nil;
+    end;
+
+    -- The path of the request being served, or "-" when none is kept.
+    generic [R: Region]
+    function pathOfCaches(caches: &![Caches, R]): String is
+        let cell: &[Buffer[String], R] := &!(caches->path);
+        return cellText(cell);
+    end;
+
+    -- The method of the request being served, or "-" when none is kept.
+    generic [R: Region]
+    function verbOfCaches(caches: &![Caches, R]): String is
+        let cell: &[Buffer[String], R] := &!(caches->verb);
+        return cellText(cell);
+    end;
+
+    -- The client of the request being served, or "-" when none is kept.
+    generic [R: Region]
+    function clientOfCaches(caches: &![Caches, R]): String is
+        let cell: &[Buffer[String], R] := &!(caches->client);
+        return cellText(cell);
+    end;
+
+    -- The text of a cell, or "-" when the cell is empty.
+    generic [R: Region]
+    function cellText(cell: &[Buffer[String], R]): String is
+        case cellGet(cell) of
+            when Some(value as text: String) do
+                return text;
+            when None do
+                return fromSpan("-");
+        end case;
+    end;
+
+    -- The panels of the hosts kept, when they are younger than a minute.
+    generic [R: Region]
+    function hostsCached(caches: &[Caches, R], at: Int64): Option[String] is
+        if (caches->hosts_at > 0) and ((at - caches->hosts_at) < hosts_cache_seconds) then
+            let cell: &[Buffer[String], R] := &(caches->hosts);
+            return cellGet(cell);
+        end if;
+        return None();
+    end;
+
+    -- Keeps the panels of the hosts for the next minute.
+    generic [R: Region]
+    function hostsKeep(caches: &![Caches, R], panels: String, at: Int64): Unit is
+        caches->hosts_at := at;
+        let cell: &![Buffer[String], R] := &!(caches->hosts);
+        cellPut(cell, panels);
+        return nil;
+    end;
+
+    -- RAMBO's key set kept, when it is younger than an hour.
+    generic [R: Region]
+    function jwksCached(caches: &[Caches, R], at: Int64, max_age: Int64): Option[String] is
+        if (caches->jwks_at > 0) and ((at - caches->jwks_at) < max_age) then
+            let cell: &[Buffer[String], R] := &(caches->jwks);
+            return cellGet(cell);
+        end if;
+        return None();
+    end;
+
+    -- Keeps RAMBO's key set for the next hour.
+    generic [R: Region]
+    function jwksKeep(caches: &![Caches, R], keys: String, at: Int64): Unit is
+        caches->jwks_at := at;
+        let cell: &![Buffer[String], R] := &!(caches->jwks);
+        cellPut(cell, keys);
+        return nil;
+    end;
+
+    -- The panels of the hosts for now: the process's kept copy while it is
+    -- younger than a minute, else one count through Roxie.Web.hostsPanel,
+    -- which reads the hosts through the index of the lines.  A copy that
+    -- could not be written stays None and the count runs again next time.
+    generic [R: Region, G: Region]
+    function cachedHosts(db: &![Database[Writing], R], caches: &![Caches, G], at: Int64): Either[DbError, String] is
+        let kept: Option[String] := hostsCached(&~caches, at);
+        case kept of
+            when Some(value as panels: String) do
+                return Right(right => panels);
+            when None do
+                case hostsPanel(&~db, at, refresh_seconds) of
+                    when Right(right as made: String) do
+                        let copy: String := fromSpan(asSpan(&made));
+                        hostsKeep(&~caches, copy, at);
+                        return Right(right => made);
+                    when Left(left as error: DbError) do
+                        return Left(left => error);
+                end case;
+        end case;
+    end;
+
+    -- searchPage with the lap log of caches: the search page of text from
+    -- line offset on (Roxie.Web.searchPage).
+    generic [R: Region, G: Region, T: Region, C: Region]
+    function searchPageFor(db: &![Database[Writing], R], caches: &![Caches, G], text: Span[Nat8, T], offset: Int64,
+                           csrf: Span[Nat8, C]): Either[DbError, String] is
+        var log: &![Log, G] := &!(caches->log);
+        return searchPage(&~db, text, offset, now(), csrf, log);
+    end;
+
+    -- Writes to standard output, the journal of roxie.service, why a page
+    -- answered 500: where, and the code of SQLite (the panels' 500s;
+    -- /ingest does the same since).
+    generic [W: Region]
+    function storageNote(where: Span[Nat8, W], code: Int32): Unit is
+        print("roxie: ");
+        print(where);
+        print(" could not be read: SQLite code ");
+        case toInt64(code) of
+            when Some(value as number: Int64) do
+                let digits: String := decimalText(number);
+                printLn(asSpan(&digits));
+                destroyString(digits);
+            when None do
+                printLn("?");
+        end case;
+        return nil;
+    end;
+
+    -- The same for a failure of Wolly.Dashboard.
+    generic [W: Region]
+    function dashboardNote(where: Span[Nat8, W], failure: DashboardFailure): Unit is
+        case failure of
+            when DashboardStorage(error as error: DbError) do
+                storageNote(where, error.code);
+            when UnfitPanels do
+                print("roxie: ");
+                print(where);
+                printLn(": the panels are not valid panels");
+        end case;
+        return nil;
+    end;
+
+    -- The same for a failure of Wolly.Auth.
+    generic [W: Region]
+    function authNote(where: Span[Nat8, W], failure: AuthError): Unit is
+        case failure of
+            when AuthStorage(error as error: DbError) do
+                storageNote(where, error.code);
+            when AuthCrypto do
+                print("roxie: ");
+                print(where);
+                printLn(": the random source, the digest or the password hash failed");
+            when AuthBadTime do
+                print("roxie: ");
+                print(where);
+                printLn(": a time below 0");
+        end case;
+        return nil;
+    end;
+
+    function orEmpty(found: Option[String]): String is
+        case found of
+            when Some(value as text: String) do
+                return text;
+            when None do
+                return fromSpan("");
+        end case;
+    end;
+
+    -- The offset of a search page: 0 to 1000000, 0 for anything else.
+    generic [R: Region]
+    function offsetOf(request: &[Request, R]): Int64 is
+        let text: String := orEmpty(query(request, "offset"));
+        var offset: Int64 := 0;
+        if (spanLength(asSpan(&text)) > 0) and (spanLength(asSpan(&text)) <= 7) then
+            case parseInt(asSpan(&text)) of
+                when Some(value as parsed: Int64) do
+                    if (parsed >= 0) and (parsed <= 1000000) then
+                        offset := parsed;
+                    end if;
+                when None do
+                    skip;
+            end case;
+        end if;
+        destroyString(text);
+        return offset;
+    end;
+
+    -- The way to log in.  For a request of htmx (a panel asking for
+    -- itself after its session ended) HX-Redirect, so the whole page goes
+    -- there and not the form into the panel.
+    generic [R: Region]
+    function toLogin(request: &[Request, R]): String is
+        let asked: String := orEmpty(requestParam(request, requestVariable()));
+        let of_htmx: Bool := isHtmxRequest(asSpan(&asked));
+        destroyString(asked);
+        if of_htmx then
+            return finish(addHeader(guarded(200, "text/plain; charset=utf-8"), "HX-Redirect", "/login"), "see /login\n");
+        end if;
+        return redirect("/login");
+    end;
+
+    -- page for the user of the session of token, or the way to log in.
+    generic [T: Region, R: Region, Q: Region, G: Region]
+    function sessionAnswer(db: &![Database[Writing], R], caches: &![Caches, G], request: &[Request, Q], token: Span[Nat8, T], page: Page): String is
+        case sessionUser(&~db, token, now()) of
+            when Right(right as found: Option[String]) do
+                case found of
+                    when Some(value as name: String) do
+                        destroyString(name);
+                        return pageFor(&~db, &~caches, request, token, page);
+                    when None do
+                        return toLogin(request);
+                end case;
+            when Left(left as error: AuthError) do
+                authNote("the session of a page", error);
+                return plain(500, "internal server error\n");
+        end case;
+    end;
+
+    -- page for the user of the request's session, or the way to log in.
+    generic [R: Region, G: Region]
+    function behindSession(db: &![Database[Writing], R], caches: &![Caches, G], request: Request, page: Page): String is
+        case sessionToken(&request) of
+            when None do
+                let output: String := toLogin(&request);
+                destroyRequest(request);
+                return output;
+            when Some(value as token: String) do
+                let output: String := sessionAnswer(&~db, &~caches, &request, asSpan(&token), page);
+                destroyString(token);
+                destroyRequest(request);
+                return output;
+        end case;
+    end;
+
+    generic [R: Region, G: Region]
+    function home(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        return behindSession(&~db, &~caches, request, Home());
+    end;
+
+    generic [R: Region, G: Region]
+    function search(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        return behindSession(&~db, &~caches, request, Search());
+    end;
+
+    generic [R: Region, G: Region]
+    function showHelp(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        return behindSession(&~db, &~caches, request, HelpPage());
+    end;
+
+    generic [R: Region, G: Region]
+    function panelPart(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        return behindSession(&~db, &~caches, request, PanelPart());
+    end;
+
+    -- The script of htmx from the working directory (Standard.Htmx): 200
+    -- with a day of cache, 404 when the operator put none there.
+    generic [R: Region, G: Region]
+    function htmxScript(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        destroyRequest(request);
+        return scriptResponse(htmx_path);
+    end;
+
+    ---
+    --- Logging in and out
+    ---
+
+    ---
+    --- The sign-in through RAMBO
+    ---
+
+    -- rambo.conf and rambo-secret in the working directory: the settings
+    -- and the client secret (deploy/rambo-secret.sh puts it there).
+    constant rambo_conf_path: Span[Nat8, Static] := "rambo.conf";
+    constant rambo_secret_path: Span[Nat8, Static] := "rambo-secret";
+
+    -- text without the line end at its end.
+    generic [T: Region]
+    function withoutLineEnd(text: Span[Nat8, T]): Span[Nat8, T] is
+        var stop: Index := spanLength(text);
+        if stop > 0 then
+            if text[stop - 1] = 10 then
+                stop := stop - 1;
+            end if;
+        end if;
+        return substring(text, 0, stop);
+    end;
+
+    function signConfig(): Option[RamboConfig] is
+        case fileText(rambo_conf_path) of
+            when None do
+                return None();
+            when Some(value as text: String) do
+                case fileText(rambo_secret_path) of
+                    when None do
+                        destroyString(text);
+                        return None();
+                    when Some(value as secret: String) do
+                        let made: Option[RamboConfig] := readSignConfig(asSpan(&text), withoutLineEnd(asSpan(&secret)));
+                        destroyString(text);
+                        destroyString(secret);
+                        return made;
+                end case;
+        end case;
+    end;
+
+    -- Where RAMBO sends the browser after its logout: /signed-out of the
+    -- redirect of rambo.conf; /signed-out of this host when there is none.
+    function signedOutAddress(): String is
+        case fileText(rambo_conf_path) of
+            when None do
+                return fromSpan("/signed-out");
+            when Some(value as text: String) do
+                let found: Option[String] := signedOutUri(asSpan(&text));
+                destroyString(text);
+                case found of
+                    when Some(value as uri: String) do
+                        return uri;
+                    when None do
+                        return fromSpan("/signed-out");
+                end case;
+        end case;
+    end;
+
+    function signNotSet(): String is
+        return plain(503, "the sign-in through RAMBO is not set up\n");
+    end;
+
+    -- GET /login and GET /oauth/start: a sign-in begun, kept with the
+    -- session of the browser, and the browser sent to RAMBO.  The iss of
+    -- RAMBO's tile is not read: ROXIE knows one issuer, the one of
+    -- rambo.conf, and the ID token is checked against it.
+    generic [R: Region, G: Region]
+    function oauthStart(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        let old: String := orEmpty(sessionToken(&request));
+        destroyRequest(request);
+        case signConfig() of
+            when None do
+                destroyString(old);
+                return signNotSet();
+            when Some(value as config: RamboConfig) do
+                let answer: String := startWith(&~db, &~caches, &config, asSpan(&old));
+                destroyRamboConfig(config);
+                destroyString(old);
+                return answer;
+        end case;
+    end;
+
+    -- The part "rambo" of the sign-in: reading the settings and beginning
+    -- it are I/O; the lap notes how long they took.
+    generic [R: Region, C: Region, T: Region, G: Region]
+    function startWith(db: &![Database[Writing], R], caches: &![Caches, G], config: &[RamboConfig, C], old: Span[Nat8, T]): String is
+        let answer: String := startIn(&~db, config, old);
+        endPart(caches, "rambo");
+        return answer;
+    end;
+
+    generic [R: Region, C: Region, T: Region]
+    function startIn(db: &![Database[Writing], R], config: &[RamboConfig, C], old: Span[Nat8, T]): String is
+        case visitorSession(&~db, old, now()) of
+            when Left(left as error: AuthError) do
+                return plain(500, "internal server error\n");
+            when Right(right as token: String) do
+                case beginLogin(config, reauthSeconds(), false) of
+                    when None do
+                        destroyString(token);
+                        return plain(500, "internal server error\n");
+                    when Some(value as begun: RamboStart) do
+                        let kept: Either[DbError, Bool] := keepPending(&~db, asSpan(&token), &begun, now());
+                        let { url as url: String, state as state: String, nonce as nonce: String, verifier as verifier: String } := begun;
+                        destroyString(state);
+                        destroyString(nonce);
+                        destroyString(verifier);
+                        var done: Bool := false;
+                        case kept of
+                            when Right(right as put: Bool) do
+                                done := put;
+                            when Left(left as error: DbError) do
+                                skip;
+                        end case;
+                        if not done then
+                            destroyString(url);
+                            destroyString(token);
+                            return plain(500, "internal server error\n");
+                        end if;
+                        let response: Response := withSessionCookie(addHeader(guarded(303, "text/plain; charset=utf-8"), "Location", asSpan(&url)), asSpan(&token));
+                        destroyString(url);
+                        destroyString(token);
+                        return finish(response, "to RAMBO\n");
+                end case;
+        end case;
+    end;
+
+    -- GET /oauth/callback: the sign-in of the session taken once, the code
+    -- redeemed, the ID token checked, and the account bound to a user
+    -- opens a session for it; any other account is 403.
+    generic [R: Region, G: Region]
+    function oauthCallback(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        let code: String := orEmpty(query(&request, "code"));
+        let state: String := orEmpty(query(&request, "state"));
+        let old: String := orEmpty(sessionToken(&request));
+        let address: String := client(&request);
+        destroyRequest(request);
+        case signConfig() of
+            when None do
+                destroyString(code);
+                destroyString(state);
+                destroyString(old);
+                destroyString(address);
+                return signNotSet();
+            when Some(value as config: RamboConfig) do
+                let answer: String := callbackWith(&~db, &~caches, &config, asSpan(&code), asSpan(&state), asSpan(&old), asSpan(&address));
+                destroyRamboConfig(config);
+                destroyString(code);
+                destroyString(state);
+                destroyString(old);
+                destroyString(address);
+                return answer;
+        end case;
+    end;
+
+    generic [R: Region, C: Region, D: Region, S: Region, T: Region, A: Region, G: Region]
+    function callbackWith(db: &![Database[Writing], R], caches: &![Caches, G], config: &[RamboConfig, C], code: Span[Nat8, D],
+                          state: Span[Nat8, S], old: Span[Nat8, T], address: Span[Nat8, A]): String is
+        let answer: String := callbackIn(&~db, &~caches, config, code, state, old, address);
+        return answer;
+    end;
+
+    -- Writes to standard output, the journal of roxie.service (line by
+    -- line, stdbuf), why RAMBO gave no tokens: the kind, and the status,
+    -- error and description of an OAuth error or the sentence of a request
+    -- that failed.  Neither code, verifier nor secret is in the error.
+    function noteRamboError(error: RamboError): Unit is
+        case error of
+            when Unreachable(detail: String) do
+                print("roxie: RAMBO did not give the tokens: unreachable: ");
+                printLn(asSpan(&detail));
+                destroyString(detail);
+            when Refused(status: Nat16, code: String, description: String) do
+                print("roxie: RAMBO did not give the tokens: refused, status ");
+                print(status);
+                print(", error ");
+                print(asSpan(&code));
+                print(": ");
+                printLn(asSpan(&description));
+                destroyString(code);
+                destroyString(description);
+            when Malformed do
+                printLn("roxie: RAMBO did not give the tokens: malformed answer");
+        end case;
+        return nil;
+    end;
+
+    generic [R: Region, C: Region, D: Region, S: Region, T: Region, A: Region, G: Region]
+    function callbackIn(db: &![Database[Writing], R], caches: &![Caches, G], config: &[RamboConfig, C], code: Span[Nat8, D],
+                        state: Span[Nat8, S], old: Span[Nat8, T], address: Span[Nat8, A]): String is
+        case takePending(&~db, old, state, now()) of
+            when Left(left as error: DbError) do
+                return plain(500, "internal server error\n");
+            when Right(right as found: Option[RamboPending]) do
+                case found of
+                    when None do
+                        return plain(400, "this sign-in is unknown here or older than ten minutes; begin again at /login\n");
+                    when Some(value as pending: RamboPending) do
+                        let { nonce as nonce: String, verifier as verifier: String } := pending;
+                        let got: Either[RamboError, RamboTokens] := exchangeCode(config, code, asSpan(&verifier));
+                        endPart(&~caches, "rambo");
+                        destroyString(verifier);
+                        case got of
+                            when Left(left as error: RamboError) do
+                                noteRamboError(error);
+                                destroyString(nonce);
+                                return plain(502, "RAMBO did not give the tokens; the journal of roxie says why\n");
+                            when Right(right as tokens: RamboTokens) do
+                                let { accessToken as access: String, idToken as id: String, refreshToken as refresh: String, expiresIn as expires: Int64 } := tokens;
+                                destroyString(access);
+                                destroyString(refresh);
+                                let answer: String := checkIn(&~db, &~caches, config, asSpan(&id), asSpan(&nonce), old, address);
+                                destroyString(id);
+                                destroyString(nonce);
+                                return answer;
+                        end case;
+                end case;
+        end case;
+    end;
+
+    generic [R: Region, C: Region, I: Region, N: Region, T: Region, A: Region, G: Region]
+    function checkIn(db: &![Database[Writing], R], caches: &![Caches, G], config: &[RamboConfig, C], id_token: Span[Nat8, I], nonce: Span[Nat8, N],
+                     old: Span[Nat8, T], address: Span[Nat8, A]): String is
+        case jwksFor(config, caches, id_token, now()) of
+            when None do
+                return plain(502, "the keys of RAMBO could not be read\n");
+            when Some(value as jwks: String) do
+                let problem: Option[String] := idTokenProblem(config, id_token, asSpan(&jwks), nonce, reauthSeconds(), now());
+                case problem of
+                    when Some(value as reason: String) do
+                        destroyString(reason);
+                        destroyString(jwks);
+                        return plain(403, "the ID token of RAMBO does not hold\n");
+                    when None do
+                        let payload: Option[String] := verifiedPayload(id_token, asSpan(&jwks));
+                        destroyString(jwks);
+                        case payload of
+                            when None do
+                                return plain(403, "the ID token of RAMBO does not hold\n");
+                            when Some(value as text: String) do
+                                let sub: Option[String] := claimText(asSpan(&text), "sub");
+                                destroyString(text);
+                                case sub of
+                                    when None do
+                                        return plain(403, "the ID token of RAMBO names no account\n");
+                                    when Some(value as account: String) do
+                                        let answer: String := enterAs(&~db, asSpan(&account), id_token, old, address);
+                                        destroyString(account);
+                                        return answer;
+                                end case;
+                        end case;
+                end case;
+        end case;
+    end;
+
+    -- RAMBO's key set for id_token: the copy the process keeps while it is
+    -- younger than an hour, else a fresh fetch.  When the kept copy does
+    -- not hold the token's key, one more fetch runs and its set is the one
+    -- checked: RAMBO may have rotated its keys inside the hour.
+    generic [R: Region, C: Region, I: Region]
+    function jwksFor(config: &[RamboConfig, C], caches: &![Caches, R], id_token: Span[Nat8, I],
+                     at: Int64): Option[String] is
+        let kept: Option[String] := jwksCached(&~caches, at, jwks_cache_seconds);
+        case kept of
+            when Some(value as set: String) do
+                let payload: Option[String] := verifiedPayload(id_token, asSpan(&set));
+                case payload of
+                    when Some(value as text: String) do
+                        destroyString(text);
+                        return Some(value => set);
+                    when None do
+                        destroyString(set);
+                end case;
+            when None do
+                skip;
+        end case;
+        let fresh: Option[String] := fetchJwks(config);
+        endPart(&~caches, "jwks");
+        case fresh of
+            when Some(value as set: String) do
+                let copy: String := fromSpan(asSpan(&set));
+                jwksKeep(&~caches, copy, at);
+                return Some(value => set);
+            when None do
+                return None();
+        end case;
+    end;
+
+    function notAllowed(): String is
+        return plain(403, "this account of RAMBO is not allowed here; the operator allows it with roxie allow\n");
+    end;
+
+    generic [R: Region, S: Region, I: Region, T: Region, A: Region]
+    function enterAs(db: &![Database[Writing], R], sub: Span[Nat8, S], id_token: Span[Nat8, I], old: Span[Nat8, T], address: Span[Nat8, A]): String is
+        case userOfSub(&~db, sub) of
+            when Left(left as error: DbError) do
+                return plain(500, "internal server error\n");
+            when Right(right as found: Option[String]) do
+                case found of
+                    when None do
+                        return notAllowed();
+                    when Some(value as name: String) do
+                        let opened: Either[AuthError, Option[String]] := externalLogin(&~db, old, asSpan(&name), audit_path, address, now());
+                        destroyString(name);
+                        case opened of
+                            when Left(left as error: AuthError) do
+                                return plain(500, "internal server error\n");
+                            when Right(right as session: Option[String]) do
+                                case session of
+                                    when None do
+                                        return notAllowed();
+                                    when Some(value as token: String) do
+                                        let kept: Bool := tableMade(keepIdToken(&~db, asSpan(&token), id_token, now()));
+                                        let response: Response := withSessionCookie(addHeader(guarded(303, "text/plain; charset=utf-8"), "Location", "/"), asSpan(&token));
+                                        destroyString(token);
+                                        return finish(response, "see /\n");
+                                end case;
+                        end case;
+                end case;
+        end case;
+    end;
+
+    -- GET /signed-out: where RAMBO sends the browser after its logout; no
+    -- session needed.
+    generic [G: Region]
+    function signedOut(caches: &![Caches, G], request: Request): String is
+        destroyRequest(request);
+        let response: Response := withoutSessionCookie(guarded(200, "text/plain; charset=utf-8"));
+        return finish(response, "Signed out of ROXIE. Sign in again at /login.\n");
+    end;
+
+    -- The ID token of the session of token, for the hint of RAMBO's logout;
+    -- empty when there is none.
+    generic [R: Region, T: Region]
+    function idTokenOf(db: &![Database[Writing], R], token: Span[Nat8, T]): String is
+        case takeIdToken(&~db, token) of
+            when Right(right as found: Option[String]) do
+                case found of
+                    when Some(value as id: String) do
+                        return id;
+                    when None do
+                        return fromSpan("");
+                end case;
+            when Left(left as error: DbError) do
+                return fromSpan("");
+        end case;
+    end;
+
+    -- The answer after ROXIE's logout: the page that posts the
+    -- ID token as hint to RAMBO's logout, coming back to /signed-out; a
+    -- redirect to /signed-out when the sign-in is not set up.  A POST, as
+    -- the token in a redirect made its address about 4 KB long, and the
+    -- web server in front answered 503 to it.
+    generic [H: Region]
+    function signOutAnswer(hint: Span[Nat8, H]): String is
+        case signConfig() of
+            when None do
+                let gone: Response := withoutSessionCookie(addHeader(guarded(303, "text/plain; charset=utf-8"), "Location", "/signed-out"));
+                return finish(gone, "see /signed-out\n");
+            when Some(value as config: RamboConfig) do
+                let back: String := signedOutAddress();
+                let page: String := logoutForm(&config, hint, asSpan(&back), "");
+                let policy: String := logoutPolicy(&config);
+                destroyRamboConfig(config);
+                destroyString(back);
+                let cached: Response := addHeader(makeResponse(200, "text/html; charset=utf-8"), "Cache-Control", "no-store");
+                let response: Response := withoutSessionCookie(addHeader(cached, "Content-Security-Policy", asSpan(&policy)));
+                destroyString(policy);
+                let output: String := finish(response, asSpan(&page));
+                destroyString(page);
+                return output;
+        end case;
+    end;
+
+    -- roxie allow NAME SUB: the account SUB of RAMBO opens sessions of the
+    -- user NAME; the user is made when there is none, with a password of
+    -- 64 random hex digits that is never shown, for no form takes one.
+    generic [N: Region, S: Region]
+    function allowCommand(name: Span[Nat8, N], sub: Span[Nat8, S]): ExitCode is
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        case openStore() of
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return ExitFailure();
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                let made: Bool := userMade(&!db, name);
+                var bound: Bool := false;
+                if made then
+                    case bindSub(&!db, sub, name) of
+                        when Right(right as done: Bool) do
+                            bound := done;
+                        when Left(left as error: DbError) do
+                            skip;
+                    end case;
+                end if;
+                closeDatabase(db);
+                if bound then
+                    printLn("roxie: the account is allowed");
+                    return ExitSuccess();
+                end if;
+                printLn("roxie: refused: no user name, or no account of RAMBO (1 to 255 printable bytes)");
+                return ExitFailure();
+        end case;
+    end;
+
+    -- Whether the user name is there, made now when it was not.
+    generic [R: Region, N: Region]
+    function userMade(db: &![Database[Writing], R], name: Span[Nat8, N]): Bool is
+        case randomBytes(32) of
+            when None do
+                return false;
+            when Some(value as bytes: String) do
+                let password: String := bytesToHex(asSpan(&bytes));
+                destroyString(bytes);
+                let added: Either[AuthError, Bool] := addUser(&~db, name, asSpan(&password), known_passwords_path);
+                destroyString(password);
+                case added of
+                    when Left(left as error: AuthError) do
+                        return false;
+                    when Right(right as done: Bool) do
+                        if done then
+                            return true;
+                        end if;
+                        -- Refused: the name is taken, or no name.  Taken is
+                        -- what is wanted; no name bindSub refuses itself.
+                        return isUserName(name);
+                end case;
+        end case;
+    end;
+
+    -- roxie revoke-user NAME: no account of RAMBO opens sessions of NAME
+    -- any more.
+    generic [N: Region]
+    function revokeUserCommand(name: Span[Nat8, N]): ExitCode is
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        case openStore() of
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return ExitFailure();
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                let removed: Either[DbError, Nat64] := unbindUser(&!db, name);
+                closeDatabase(db);
+                case removed of
+                    when Right(right as count: Nat64) do
+                        print("roxie: accounts no more allowed: ");
+                        printLn(count);
+                        return ExitSuccess();
+                    when Left(left as error: DbError) do
+                        printLn("roxie: the accounts could not be taken out");
+                        return ExitFailure();
+                end case;
+        end case;
+    end;
+
+    generic [R: Region, G: Region]
+    function doLogout(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        case sessionToken(&request) of
+            when Some(value as token: String) do
+                if allowed(&request, asSpan(&token)) then
+                    let address: String := client(&request);
+                    destroyRequest(request);
+                    let hint: String := idTokenOf(&~db, asSpan(&token));
+                    let ended: Either[AuthError, Unit] := logout(&~db, asSpan(&token), asSpan(&address), now(), audit_path);
+                    destroyString(token);
+                    destroyString(address);
+                    case ended of
+                        when Right(right as done: Unit) do
+                            let output: String := signOutAnswer(asSpan(&hint));
+                            destroyString(hint);
+                            return output;
+                        when Left(left as error: AuthError) do
+                            destroyString(hint);
+                            return plain(500, "internal server error\n");
+                    end case;
+                else
+                    destroyString(token);
+                    destroyRequest(request);
+                    return plain(403, "forbidden\n");
+                end if;
+            when None do
+                destroyRequest(request);
+                return plain(403, "forbidden\n");
+        end case;
+    end;
+
+    ---
+    --- The second factor (Wolly.Totp, after Wolly's examples/login)
+    ---
+
+    ---
+    --- The collector
+    ---
+
+    generic [R: Region, G: Region]
+    function ingest(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        let output: String := answerIngest(&~db, &request, now());
+        destroyRequest(request);
+        return output;
+    end;
+
+    -- GET /api/query: a reader's query with its token (Roxie.Reader).
+    generic [R: Region, G: Region]
+    function apiQuery(db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        let lap_log: &![Log, G] := &!(caches->log);
+        let output: String := answerReader(&~db, &request, now(), versionNumber(), lap_log);
+        destroyRequest(request);
+        return output;
+    end;
+
+    -- A route of the collector: its verb, its pattern and the page it
+    -- answers with.
+    record SiteRoute: Free is
+        verb: Span[Nat8, Static];
+        pattern: Span[Nat8, Static];
+        page: Page;
+    end;
+
+    function routeOf(verb: Span[Nat8, Static], pattern: Span[Nat8, Static], page: Page): SiteRoute is
+        return SiteRoute(verb => verb, pattern => pattern, page => page);
+    end;
+
+    -- Whether the page needs the store: every page but htmx.min.js and the
+    -- signed-out page, which answer without one, as they did before the
+    -- store was kept.
+    function needsStore(page: Page): Bool is
+        case page of
+            when Htmx do
+                return false;
+            when Out do
+                return false;
+            when Home do
+                return true;
+            when Search do
+                return true;
+            when HelpPage do
+                return true;
+            when PanelPart do
+                return true;
+            when Start do
+                return true;
+            when Callback do
+                return true;
+            when Logout do
+                return true;
+            when Ingest do
+                return true;
+            when Query do
+                return true;
+        end case;
+    end;
+
+    -- The answer of a page that needs no store: the script of htmx, or the
+    -- page after the logout (whose handler keeps the caches, not the store).
+    generic [G: Region]
+    function barePage(page: Page, caches: &![Caches, G], request: Request): String is
+        case page of
+            when Htmx do
+                destroyRequest(request);
+                return scriptResponse(htmx_path);
+            when Out do
+                return signedOut(&~caches, request);
+            when Home do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Search do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when HelpPage do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when PanelPart do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Start do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Callback do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Logout do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Ingest do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Query do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+        end case;
+    end;
+
+    -- The answer of a page of the store, with the store and the caches of
+    -- the process.
+    generic [R: Region, G: Region]
+    function storePage(page: Page, db: &![Database[Writing], R], caches: &![Caches, G], request: Request): String is
+        case page of
+            when Home do
+                return home(&~db, &~caches, request);
+            when Search do
+                return search(&~db, &~caches, request);
+            when HelpPage do
+                return showHelp(&~db, &~caches, request);
+            when PanelPart do
+                return panelPart(&~db, &~caches, request);
+            when Start do
+                return oauthStart(&~db, &~caches, request);
+            when Callback do
+                return oauthCallback(&~db, &~caches, request);
+            when Logout do
+                return doLogout(&~db, &~caches, request);
+            when Ingest do
+                return ingest(&~db, &~caches, request);
+            when Query do
+                return apiQuery(&~db, &~caches, request);
+            when Htmx do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+            when Out do
+                destroyRequest(request);
+                return plain(500, "internal server error\n");
+        end case;
+    end;
+
+    -- Whether verb fits wanted, as Wolly.Router compares them.
+    generic [V: Region, M: Region]
+    function methodFits(verb: Span[Nat8, V], wanted: Span[Nat8, M]): Bool is
+        if equal(verb, wanted) then
+            return true;
+        end if;
+        return equal(verb, "HEAD") and equal(wanted, "GET");
+    end;
+
+    -- The routes of the collector, in the order they are tried.
+    function routeSet(): Buffer[SiteRoute] is
+        var routes: Buffer[SiteRoute] := allocateEmpty();
+        insertBack(&!routes, routeOf("GET", "/", Home()));
+        insertBack(&!routes, routeOf("GET", "/search", Search()));
+        insertBack(&!routes, routeOf("GET", "/help", HelpPage()));
+        insertBack(&!routes, routeOf("GET", "/panel/:name", PanelPart()));
+        insertBack(&!routes, routeOf("GET", "/htmx.min.js", Htmx()));
+        insertBack(&!routes, routeOf("GET", "/login", Start()));
+        insertBack(&!routes, routeOf("GET", "/oauth/start", Start()));
+        insertBack(&!routes, routeOf("GET", "/oauth/callback", Callback()));
+        insertBack(&!routes, routeOf("GET", "/signed-out", Out()));
+        insertBack(&!routes, routeOf("POST", "/logout", Logout()));
+        insertBack(&!routes, routeOf("POST", "/ingest", Ingest()));
+        insertBack(&!routes, routeOf("GET", "/api/query", Query()));
+        return routes;
+    end;
+
+    -- One request of the collector: the first route that fits its verb and
+    -- pattern answers it.  The lap begins here, the store opens on the
+    -- first request that needs it and stays (a store that failed while a
+    -- handler worked is closed, so the next request opens it anew), and the
+    -- lap ends when the answer is there.  A request without a fitting route
+    -- gets 405 or 404.
+    function handleSite(turn: Turn[Site]): Served[Site] is
+        let { state as site: Site, request as request0: Request } := turn;
+        var request: Request := request0;
+        let { store as held: Option[Database[Writing]], caches as caches0: Caches } := site;
+        var caches: Caches := caches0;
+        startRequest(&!caches, &request);
+        var routes: Buffer[SiteRoute] := routeSet();
+        var verb: String := fromSpan("");
+        var path: String := fromSpan("");
+        case requestMethod(&request) of
+            when Some(value as found: String) do
+                destroyString(verb);
+                verb := found;
+            when None do
+                skip;
+        end case;
+        case requestPath(&request) of
+            when Some(value as found: String) do
+                destroyString(path);
+                path := found;
+            when None do
+                skip;
+        end case;
+        -- As Wolly.Middleware.knownMethods: a method the web application
+        -- does not answer gets 405 or, without one, 400.
+        var refused_method: Bool := false;
+        var refused_output: String := fromSpan("");
+        if spanLength(asSpan(&verb)) = 0 then
+            destroyString(refused_output);
+            refused_method := true;
+            refused_output := finish(addHeader(makeResponse(400, "text/plain; charset=utf-8"), "Content-Type", "text/plain; charset=utf-8"), "bad request\n");
+        else if not knownMethod(asSpan(&verb)) then
+            destroyString(refused_output);
+            refused_method := true;
+            refused_output := finish(addHeader(makeResponse(405, "text/plain; charset=utf-8"), "Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"), "method not allowed\n");
+        end if;
+        var hit: Bool := false;
+        var chosen: Index := 0;
+        var path_fits: Bool := false;
+        var allow: StringBuilder := makeStringBuilder();
+        let count: Index := bufferLength(&routes);
+        var i: Index := 0;
+        while (i < count) and (not hit) do
+            let route: SiteRoute := nth(&routes, i);
+            if matches(route.pattern, asSpan(&path)) then
+                if methodFits(asSpan(&verb), route.verb) then
+                    hit := true;
+                    chosen := i;
+                else
+                    if path_fits then
+                        writeString(&!allow, ", ");
+                    end if;
+                    writeString(&!allow, route.verb);
+                    path_fits := true;
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        destroyString(verb);
+        destroyString(path);
+        let allow_list: String := finalize(allow);
+        let request_id: String := newRequestId();
+        if refused_method then
+            destroyString(allow_list);
+            destroyRequest(request);
+            destroyFree(routes);
+            return deliver(caches, held, refused_output, request_id);
+        else if hit then
+            destroyString(allow_list);
+            destroyString(refused_output);
+            let route: SiteRoute := nth(&routes, chosen);
+            destroyFree(routes);
+            if needsStore(route.page) then
+                case held of
+                    when Some(value as conn: Database[Writing]) do
+                        var db: Database[Writing] := conn;
+                        if healthy(&!db) then
+                            endPart(&!caches, "store");
+                            let answer: String := storePage(route.page, &!db, &!caches, request);
+                            return deliver(caches, Some(value => db), answer, request_id);
+                        else
+                            closeDatabase(db);
+                            case openStore() of
+                                when Right(right as fresh: Database[Writing]) do
+                                    endPart(&!caches, "store");
+                                    var opened: Database[Writing] := fresh;
+                                    let answer: String := storePage(route.page, &!opened, &!caches, request);
+                                    return deliver(caches, Some(value => opened), answer, request_id);
+                                when Left(left as error: DbError) do
+                                    endPart(&!caches, "store");
+                                    destroyRequest(request);
+                                    storageNote("roxie.db, opened for a page", error.code);
+                                    let none: Option[Database[Writing]] := None();
+                                    return deliver(caches, none, plain(503, "storage\n"), request_id);
+                            end case;
+                        end if;
+                    when None do
+                        case openStore() of
+                            when Right(right as conn: Database[Writing]) do
+                                endPart(&!caches, "store");
+                                var db: Database[Writing] := conn;
+                                let answer: String := storePage(route.page, &!db, &!caches, request);
+                                return deliver(caches, Some(value => db), answer, request_id);
+                            when Left(left as error: DbError) do
+                                endPart(&!caches, "store");
+                                destroyRequest(request);
+                                storageNote("roxie.db, opened for a page", error.code);
+                                let none: Option[Database[Writing]] := None();
+                                return deliver(caches, none, plain(503, "storage\n"), request_id);
+                        end case;
+                end case;
+            else
+                let answer: String := barePage(route.page, &!caches, request);
+                return deliver(caches, held, answer, request_id);
+            end if;
+        else if path_fits then
+            destroyString(refused_output);
+            destroyRequest(request);
+            let refusal: Response := addHeader(makeResponse(405, "text/plain; charset=utf-8"), "Allow", asSpan(&allow_list));
+            destroyString(allow_list);
+            destroyFree(routes);
+            return deliver(caches, held, finish(refusal, "method not allowed\n"), request_id);
+        else
+            destroyString(allow_list);
+            destroyString(refused_output);
+            destroyRequest(request);
+            destroyFree(routes);
+            return deliver(caches, held, plain(404, "not found\n"), request_id);
+        end if;
+    end;
+
+    -- Finishes one answer: the request id and the headers that
+    -- Wolly.Middleware.dispatchLogged added, the lap and the access line,
+    -- and the state for the next request.
+    function deliver(caches: Caches, held: Option[Database[Writing]], served: String, request_id: String): Served[Site] is
+        var the_caches: Caches := caches;
+        var the_served: String := served;
+        let identified: String := withHeader(the_served, "X-Request-Id", asSpan(&request_id));
+        let secured: String := securityHeaders(identified);
+        let millis: Int64 := endRequest(&!the_caches, answerStatus(asSpan(&secured)), asSpan(&request_id));
+        destroyString(request_id);
+        return Served(state => Site(store => held, caches => the_caches), answer => secured);
+    end;
+
+    -- The keys and the tables, the keys made when there are none.
+    function tableMade(problem: Option[DbError]): Bool is
+        case problem of
+            when Some(value as error: DbError) do
+                return false;
+            when None do
+                return true;
+        end case;
+    end;
+
+    function prepare(): Bool is
+        case readKey(key_path) of
+            when Some(value as key: String) do
+                destroyString(key);
+            when None do
+                if not makeKey(key_path) then
+                    printLn("roxie: csrf.key is unfit and could not be made: mode 0600, 32 to 4096 bytes");
+                    return false;
+                end if;
+        end case;
+        case readKey(pseudonym_key_path) of
+            when Some(value as key: String) do
+                destroyString(key);
+            when None do
+                if not makeKey(pseudonym_key_path) then
+                    printLn("roxie: pseudonym.key is unfit and could not be made: mode 0600, 32 to 4096 bytes");
+                    return false;
+                end if;
+        end case;
+        case openStore() of
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                let auth: Either[AuthError, Unit] := prepareAuth(&!db);
+                let kept: Bool := prepareIngest(&!db);
+                --: the sign-ins of RAMBO and the accounts bound.
+                let rambo: Option[DbError] := prepareRambo(&!db);
+                let bound: Option[DbError] := prepareSign(&!db);
+                let sign_ready: Bool := tableMade(rambo) and tableMade(bound);
+                closeDatabase(db);
+                case auth of
+                    when Left(left as error: AuthError) do
+                        printLn("roxie: the tables of users and sessions could not be made");
+                        return false;
+                    when Right(right as done: Unit) do
+                        if not kept then
+                            printLn("roxie: the tables of lines, tokens and metrics could not be made");
+                        end if;
+                        if not sign_ready then
+                            printLn("roxie: the tables of the sign-in through RAMBO could not be made");
+                        end if;
+                        return kept and sign_ready;
+                end case;
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return false;
+        end case;
+    end;
+
+    function collectorLimits(): Limits is
+        let base: Limits := defaultLimits();
+        return Limits(workers => base.workers, connections => base.connections, paramsBytes => base.paramsBytes,
+                      bodyBytes => mostBatchBytes(), requestMilliseconds => base.requestMilliseconds,
+                      writeMilliseconds => base.writeMilliseconds);
+    end;
+
+    -- Whether path may be the collector's socket: absolute, at most 100
+    -- bytes (a Unix socket address holds 108), no control byte.
+    generic [P: Region]
+    function isSocketPath(path: Span[Nat8, P]): Bool is
+        let size: Index := spanLength(path);
+        if (size < 2) or (size > 100) then
+            return false;
+        end if;
+        if path[0] /= '/' then
+            return false;
+        end if;
+        var i: Index := 0;
+        while i < size do
+            if (path[i] < 32) or (path[i] = 127) then
+                return false;
+            end if;
+            i := i + 1;
+        end while;
+        return true;
+    end;
+
+    generic [S: Region]
+    function runServer(socket: Span[Nat8, S]): ExitCode is
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        var states: Buffer[Site] := allocateEmpty();
+        let workers: Index := workersOf(collectorLimits());
+        var made: Index := 0;
+        while made < workers do
+            insertBack(&!states, makeSite());
+            made := made + 1;
+        end while;
+        var code: ExitCode := ExitFailure();
+        case serveWith(socket, &!states, handleSite, collectorLimits()) of
+            when Stopped(accepted as accepted: Index) do
+                print("roxie: stopped, connections accepted: ");
+                printLn(accepted);
+                code := ExitSuccess();
+            when NoSocket do
+                print("roxie: the socket could not be made: ");
+                printLn(socket);
+            when NotStarted do
+                printLn("roxie: the server did not start");
+        end case;
+        while bufferLength(&states) > 0 do
+            let site: Site := removeFirst(&!states);
+            closeSite(site);
+        end while;
+        destroyEmpty(states);
+        return code;
+    end;
+
+    -- The number of states the collector's loop hands out: one per worker
+    -- (Standard.FcgiServer.Limits.workers), at least one.
+    function workersOf(limits: Limits): Index is
+        if limits.workers = 0 then
+            return 1;
+        end if;
+        return limits.workers;
+    end;
+
+    -- A state of the collector with no store yet and empty caches.
+    function makeSite(): Site is
+        let none: Option[Database[Writing]] := None();
+        return Site(store => none, caches => makeCaches());
+    end;
+
+    -- Gives back an option of a connection: closes what it holds, and
+    -- consumes the option itself.
+    function destroyKept(held: Option[Database[Writing]]): Unit is
+        case held of
+            when Some(value as conn: Database[Writing]) do
+                closeDatabase(conn);
+            when None do
+                skip;
+        end case;
+        return nil;
+    end;
+
+    -- Gives back what a state holds when the loop is over.
+    function closeSite(site: Site): Unit is
+        let { store as held: Option[Database[Writing]], caches as caches0: Caches } := site;
+        case held of
+            when Some(value as conn: Database[Writing]) do
+                closeDatabase(conn);
+            when None do
+                skip;
+        end case;
+        closeCaches(caches0);
+        return nil;
+    end;
+
+    -- Gives back the caches: the cells and the log.
+    function closeCaches(caches: Caches): Unit is
+        let { log as log0: Log, access as access0: Log, lap as lap0: Lap, path as path0: Buffer[String],
+              verb as verb0: Buffer[String], client as client0: Buffer[String], hosts as hosts0: Buffer[String],
+              hosts_at as hosts_at0: Int64, jwks as jwks0: Buffer[String], jwks_at as jwks_at0: Int64 } := caches;
+        closeCell(path0);
+        closeCell(verb0);
+        closeCell(client0);
+        closeCell(hosts0);
+        closeCell(jwks0);
+        let closed: Bool := closeLog(log0);
+        let access_closed: Bool := closeLog(access0);
+        return nil;
+    end;
+
+    -- Gives back the one string of a cell, if it holds one.
+    function closeCell(cell: Buffer[String]): Unit is
+        var held: Buffer[String] := cell;
+        while bufferLength(&held) > 0 do
+            let one: String := removeFirst(&!held);
+            destroyString(one);
+        end while;
+        destroyEmpty(held);
+        return nil;
+    end;
+
+    ---
+    --- Commands
+    ---
+
+    generic [N: Region]
+    function tokenCommand(name: Span[Nat8, N], revoke: Bool): ExitCode is
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        case openStore() of
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                if revoke then
+                    let revoked: Either[DbError, Bool] := revokeTokens(&!db, name);
+                    closeDatabase(db);
+                    case revoked of
+                        when Right(right as done: Bool) do
+                            if done then
+                                printLn("roxie: tokens revoked");
+                                return ExitSuccess();
+                            end if;
+                            printLn("roxie: refused: the host has no token");
+                            return ExitFailure();
+                        when Left(left as error: DbError) do
+                            printLn("roxie: the tokens could not be revoked");
+                            return ExitFailure();
+                    end case;
+                else
+                    let issued: Either[DbError, Option[String]] := issueToken(&!db, name, now());
+                    closeDatabase(db);
+                    case issued of
+                        when Right(right as given: Option[String]) do
+                            case given of
+                                when Some(value as token: String) do
+                                    printLn(asSpan(&token));
+                                    destroyString(token);
+                                    return ExitSuccess();
+                                when None do
+                                    printLn("roxie: refused: the host is no name (1 to 64 bytes of a to z, 0 to 9, dot, hyphen)");
+                                    return ExitFailure();
+                            end case;
+                        when Left(left as error: DbError) do
+                            printLn("roxie: the token could not be stored");
+                            return ExitFailure();
+                    end case;
+                end if;
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return ExitFailure();
+        end case;
+    end;
+
+    -- roxie reader NAME and roxie revoke-reader NAME: the tokens of
+    -- _reader.NAME (Roxie.Reader).
+    generic [N: Region]
+    function readerCommand(name: Span[Nat8, N], revoke: Bool): ExitCode is
+        case readerOwner(name) of
+            when Some(value as owner: String) do
+                let code: ExitCode := tokenCommand(asSpan(&owner), revoke);
+                destroyString(owner);
+                return code;
+            when None do
+                printLn("roxie: refused: the reader is no name (1 to 56 bytes of a to z, 0 to 9, hyphen)");
+                return ExitFailure();
+        end case;
+    end;
+
+    ---
+    --- The agent
+    ---
+
+    generic [P: Region]
+    function fileText(path: Span[Nat8, P]): Option[String] is
+        case openRead(path) of
+            when Some(value as opened: FileDescriptor) do
+                var file: FileDescriptor := opened;
+                let text: Option[String] := readAll(&!file);
+                let closed: Bool := closeFile(file);
+                case text of
+                    when Some(value as content: String) do
+                        if spanLength(asSpan(&content)) > config_most then
+                            destroyString(content);
+                            return None();
+                        else
+                            return Some(value => content);
+                        end if;
+                    when None do
+                        return None();
+                end case;
+            when None do
+                return None();
+        end case;
+    end;
+
+    -- The digits of a count, none below 0 (a count is never below 0).
+    generic [B: Region]
+    function writeCount(out: &![StringBuilder, B], count: Int64): Unit is
+        if count >= 10 then
+            writeCount(&~out, count / 10);
+        end if;
+        if count >= 0 then
+            let digit: Int64 := count - ((count / 10) * 10);
+            case toNat8(digit + 48) of
+                when Some(value as byte: Nat8) do
+                    writeByte(&~out, byte);
+                when None do
+                    skip;
+            end case;
+        end if;
+        return nil;
+    end;
+
+    -- What the agent says goes to the standard error, a line at once:
+    -- stdio buffers the standard output fully when it is a pipe, as to
+    -- syslog under rc.d on edge, and a line of a round would
+    -- wait there until the agent ends.
+    generic [Q: Region, T: Region]
+    function agentSays(power: &![RootCapability, Q], text: Span[Nat8, T]): Unit is
+        var out: StringBuilder := makeStringBuilder();
+        writeString(&!out, "roxie agent: ");
+        writeString(&!out, text);
+        writeByte(&!out, 10);
+        let line: String := finalize(out);
+        toError(&~power, asSpan(&line));
+        destroyString(line);
+        return nil;
+    end;
+
+    -- The line of the rounds in tally, report being the last of them:
+    -- lines, batches taken and set aside, whether the last kept a batch
+    -- back, and how many rounds when more than one.
+    generic [Q: Region]
+    function sayTally(power: &![RootCapability, Q], tally: Tally, report: RoundReport): Unit is
+        var out: StringBuilder := makeStringBuilder();
+        writeString(&!out, "lines ");
+        writeCount(&!out, tally.collected);
+        writeString(&!out, ", batches taken ");
+        writeCount(&!out, tally.taken);
+        writeString(&!out, ", set aside ");
+        writeCount(&!out, tally.setAside);
+        if report.keptBack then
+            writeString(&!out, ", kept back at status ");
+            case toInt64(report.status) of
+                when Some(value as status: Int64) do
+                    writeCount(&!out, status);
+                when None do
+                    skip;
+            end case;
+        end if;
+        if tally.rounds > 1 then
+            writeString(&!out, ", in ");
+            writeCount(&!out, tally.rounds);
+            writeString(&!out, " rounds");
+        end if;
+        let line: String := finalize(out);
+        agentSays(&~power, asSpan(&line));
+        destroyString(line);
+        return nil;
+    end;
+
+    generic [Q: Region]
+    function sayUnreadable(power: &![RootCapability, Q], report: RoundReport): Unit is
+        if report.unreadable > 0 then
+            var out: StringBuilder := makeStringBuilder();
+            writeString(&!out, "files not read: ");
+            writeCount(&!out, report.unreadable);
+            let line: String := finalize(out);
+            agentSays(&~power, asSpan(&line));
+            destroyString(line);
+        end if;
+        return nil;
+    end;
+
+    -- The line of one round, for agent-once: said when the round moved anything.
+    generic [Q: Region]
+    function sayRound(power: &![RootCapability, Q], report: RoundReport): Unit is
+        if movedAnything(report) then
+            sayTally(&~power, counted(freshTally(0), report), report);
+        end if;
+        sayUnreadable(&~power, report);
+        return nil;
+    end;
+
+    -- Rounds of config with token in the state db until a signal ends
+    -- them, or one; nothing when the tables are not ready.
+    generic [Q: Region, R: Region, C: Region, T: Region, Z: Region]
+    function roundsWith(power: &![RootCapability, Q], db: &![Database[Writing], R], config: &[AgentConfig, C],
+                        token: Span[Nat8, T], zone: &[Zone, Z], once: Bool, ready: Bool): ExitCode is
+        if not ready then
+            agentSays(&~power, "the tables of the state could not be made");
+            return ExitFailure();
+        end if;
+        if once then
+            let report: RoundReport := round(&~db, config, token, zone, now());
+            sayRound(&~power, report);
+            if report.keptBack or (report.unreadable > 0) then
+                return ExitFailure();
+            end if;
+            return ExitSuccess();
+        end if;
+        case watchSignals(Wanted(hangup => false, interrupt => true, terminate => true, user1 => false, user2 => false)) of
+            when None do
+                agentSays(&~power, "the signals could not be watched");
+                return ExitFailure();
+            when Some(value as watched: Signals) do
+                var signals: Signals := watched;
+                var going: Bool := true;
+                let pause: Nat32 := waitOf(config->every);
+                -- Rounds that went well are said together every report
+                -- seconds, the first at once (Roxie.Agent.dueAt).
+                var tally: Tally := freshTally(0);
+                while going do
+                    let at: Int64 := now();
+                    let report: RoundReport := round(&~db, config, token, zone, at);
+                    if movedAnything(report) then
+                        tally := counted(tally, report);
+                    end if;
+                    if dueAt(tally, report, at, config->report) then
+                        sayTally(&~power, tally, report);
+                        tally := freshTally(at);
+                    end if;
+                    sayUnreadable(&~power, report);
+                    let woken: Bool := waitSignal(&!signals, pause);
+                    if shutdownRequested(&!signals) then
+                        going := false;
+                    end if;
+                end while;
+                let stopped: Bool := stopWatching(signals);
+                agentSays(&~power, "stopped");
+                return ExitSuccess();
+        end case;
+    end;
+
+    generic [Q: Region, C: Region, T: Region, Z: Region]
+    function rounds(power: &![RootCapability, Q], config: &[AgentConfig, C], token: Span[Nat8, T], zone: &[Zone, Z], once: Bool): ExitCode is
+        case openSqlite(asSpan(&(config->state))) of
+            when Left(left as error: DbError) do
+                agentSays(&~power, "the state could not be opened");
+                return ExitFailure();
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                -- A new state numbers its batches above the time in milliseconds, above
+                -- any state of this host before it (Roxie.Outbox.startNumbersAt).
+                let tables: Bool := prepareOutbox(&!db);
+                let started: Bool := startNumbersAt(&!db, now() * 1000);
+                let ready: Bool := tables and started;
+                let code: ExitCode := roundsWith(&~power, &!db, config, token, zone, once, ready);
+                closeDatabase(db);
+                return code;
+        end case;
+    end;
+
+    function waitOf(seconds: Int64): Nat32 is
+        case toNat32(seconds * 1000) of
+            when Some(value as millis: Nat32) do
+                return millis;
+            when None do
+                return 10000;
+        end case;
+    end;
+
+    -- The zone of this host for the lines of the BSD form, read
+    -- before the agent is confined: TZ, else /etc/localtime.  UTC, said
+    -- once, when neither is read.
+    generic [Q: Region]
+    function hostZone(power: &![RootCapability, Q]): Zone is
+        case localZone() of
+            when Right(right as zone: Zone) do
+                return zone;
+            when Left(left as why: ZoneFailure) do
+                agentSays(&~power, "the zone of this host could not be read, lines of the BSD form are read in UTC");
+                return utcZone();
+        end case;
+    end;
+
+    generic [Q: Region, C: Region]
+    function agentWith(power: &![RootCapability, Q], config: &[AgentConfig, C], once: Bool): ExitCode is
+        case readToken(asSpan(&(config->token))) of
+            when None do
+                agentSays(&~power, "the token could not be read: 64 hex digits in a file of mode 0600");
+                return ExitFailure();
+            when Some(value as token: String) do
+                -- Confined before the state is opened, once the
+                -- configuration and the token are read: an agent
+                -- nothing confines does not run.  The rounds of agent-once
+                -- say nothing when nothing is new, so only the agent that
+                -- keeps running names what confines it.
+                let zone: Zone := hostZone(&~power);
+                let report: Report := applyPolicy(agentPolicy(config));
+                if not once then
+                    let line: String := describeReport(report);
+                    agentSays(&~power, asSpan(&line));
+                    destroyString(line);
+                end if;
+                if not reportApplied(report) then
+                    destroyString(token);
+                    destroyZone(zone);
+                    agentSays(&~power, "nothing confines the agent, so it does not run");
+                    return ExitFailure();
+                end if;
+                let code: ExitCode := rounds(&~power, config, asSpan(&token), &zone, once);
+                destroyString(token);
+                destroyZone(zone);
+                return code;
+        end case;
+    end;
+
+    generic [Q: Region, P: Region]
+    function agentCommand(power: &![RootCapability, Q], path: Span[Nat8, P], once: Bool): ExitCode is
+        case fileText(path) of
+            when None do
+                agentSays(&~power, "the configuration could not be read");
+                return ExitFailure();
+            when Some(value as text: String) do
+                let read: Either[ConfigError, AgentConfig] := readConfig(asSpan(&text));
+                destroyString(text);
+                case read of
+                    when Left(left as error: ConfigError) do
+                        var out: StringBuilder := makeStringBuilder();
+                        writeString(&!out, "the configuration is refused at line ");
+                        case toInt64(error.line) of
+                            when Some(value as number: Int64) do
+                                writeCount(&!out, number);
+                            when None do
+                                skip;
+                        end case;
+                        writeString(&!out, ": ");
+                        writeString(&!out, configProblemName(error.problem));
+                        let line: String := finalize(out);
+                        agentSays(&~power, asSpan(&line));
+                        destroyString(line);
+                        return ExitFailure();
+                    when Right(right as config: AgentConfig) do
+                        let code: ExitCode := agentWith(&~power, &config, once);
+                        destroyConfig(config);
+                        return code;
+                end case;
+        end case;
+    end;
+
+    -- The lines of audit.log older than Wolly.AuditLog keeps them (365
+    -- days), taken out under a writing transaction, as Wolly.Auth writes
+    -- each line under one, so none written meanwhile is lost.
+    -- None when the transaction or the rewrite failed.
+    generic [R: Region]
+    function pruneAudit(db: &![Database[Writing], R]): Option[Int64] is
+        case begin(&~db) of
+            when Right(right as transaction: Transaction) do
+                let removed: Option[Int64] := pruneAuditLog(audit_path, now());
+                case commit(&~db, transaction) of
+                    when Right(right as done: Unit) do
+                        return removed;
+                    when Left(left as error: DbError) do
+                        return removed;
+                end case;
+            when Left(left as error: DbError) do
+                return None();
+        end case;
+    end;
+
+    -- Takes the lines and samples older than days days out of the store.
+    generic [D: Region]
+    function pruneCommand(days: Span[Nat8, D]): ExitCode is
+        var count: Int64 := 0;
+        if (spanLength(days) > 0) and (spanLength(days) <= 5) then
+            case parseInt(days) of
+                when Some(value as parsed: Int64) do
+                    count := parsed;
+                when None do
+                    skip;
+            end case;
+        end if;
+        if (count < 1) or (count > 36500) then
+            printLn("roxie: refused: DAYS is a number from 1 to 36500");
+            return ExitFailure();
+        end if;
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        case openStore() of
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                let report: PruneReport := pruneBefore(&!db, now() - (count * 86400));
+                let audit: Option[Int64] := pruneAudit(&!db);
+                closeDatabase(db);
+                print("roxie: lines pruned ");
+                print(report.lines);
+                print(", samples pruned ");
+                print(report.samples);
+                case audit of
+                    when Some(value as removed: Int64) do
+                        print(", audit lines pruned ");
+                        printLn(removed);
+                    when None do
+                        printLn("");
+                        printLn("roxie: audit.log was not pruned; run it again");
+                        return ExitFailure();
+                end case;
+                if not report.whole then
+                    printLn("roxie: the prune did not go through; run it again");
+                    return ExitFailure();
+                end if;
+                return ExitSuccess();
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return ExitFailure();
+        end case;
+    end;
+
+    -- roxie relevel: every kept line the level Roxie.Line finds in it now
+    --; once after an update that changes the levels, and again
+    -- without harm.
+    -- The steps of relevel with a pause between them: each step
+    -- reads 1000 lines without the write lock and writes at most 10 a
+    -- transaction, then the collector has 200 ms to take the lock.  A line
+    -- a step tells how far it is; TERM or INT ends it between two steps,
+    -- and a run again goes over every line, again without harm.
+    generic [R: Region]
+    function relevelSteps(db: &![Database[Writing], R]): ExitCode is
+        case watchSignals(Wanted(hangup => false, interrupt => true, terminate => true, user1 => false, user2 => false)) of
+            when None do
+                printLn("roxie relevel: the signals could not be watched");
+                return ExitFailure();
+            when Some(value as watched: Signals) do
+                var signals: Signals := watched;
+                var after: Int64 := 0;
+                var seen: Int64 := 0;
+                var changed: Int64 := 0;
+                var going: Bool := true;
+                var whole: Bool := true;
+                var stopped: Bool := false;
+                while going do
+                    let part: RelevelPart := relevelAfter(&~db, after);
+                    seen := seen + part.seen;
+                    changed := changed + part.changed;
+                    if not part.whole then
+                        whole := false;
+                        going := false;
+                    else
+                        if part.seen = 0 then
+                            going := false;
+                        else
+                            after := part.last;
+                            print("roxie relevel: lines read ");
+                            print(seen);
+                            print(", level changed ");
+                            printLn(changed);
+                            let woken: Bool := waitSignal(&!signals, relevel_pause);
+                            if shutdownRequested(&!signals) then
+                                stopped := true;
+                                going := false;
+                            end if;
+                        end if;
+                    end if;
+                end while;
+                let unwatched: Bool := stopWatching(signals);
+                print("roxie: lines read ");
+                print(seen);
+                print(", level changed ");
+                printLn(changed);
+                if not whole then
+                    printLn("roxie: the relevel did not go through; run it again");
+                    return ExitFailure();
+                end if;
+                if stopped then
+                    printLn("roxie: the relevel stopped on a signal; run it again to go over every line");
+                end if;
+                return ExitSuccess();
+        end case;
+    end;
+
+    function relevelCommand(): ExitCode is
+        if not prepare() then
+            return ExitFailure();
+        end if;
+        case openStore() of
+            when Right(right as opened: Database[Writing]) do
+                var db: Database[Writing] := opened;
+                let code: ExitCode := relevelSteps(&!db);
+                closeDatabase(db);
+                return code;
+            when Left(left as error: DbError) do
+                printLn("roxie: roxie.db could not be opened");
+                return ExitFailure();
+        end case;
+    end;
+
+    ---
+    --- The command line
+    ---
+
+    constant notice: Span[Nat8, Static] := "2026 Heiko Zimmermann";
+    constant manual_date: Span[Nat8, Static] := "October 22, 2026";
+    constant banner: Span[Nat8, Static] := " ####   ###  #   # ##### #####\n #   # #   #  # #    #   #\n ####  #   #   #     #   ####\n #  #  #   #  # #    #   #\n #   #  ###  #   # ##### #####\n";
+
+    -- The keys of what roxie declares.
+    record Keys: Free is
+        verbose: FlagKey;
+        json: FlagKey;
+        sandbox: FlagKey;
+        socket: PathKey;
+        serveWord: SubcommandKey;
+        serveSocket: PositionalKey;
+        agentWord: SubcommandKey;
+        agentConfig: PositionalKey;
+        onceWord: SubcommandKey;
+        onceConfig: PositionalKey;
+        tokenWord: SubcommandKey;
+        tokenHost: PositionalKey;
+        revokeWord: SubcommandKey;
+        revokeHost: PositionalKey;
+        readerWord: SubcommandKey;
+        readerName: PositionalKey;
+        revokeReaderWord: SubcommandKey;
+        revokeReaderName: PositionalKey;
+        allowWord: SubcommandKey;
+        allowName: PositionalKey;
+        allowSub: PositionalKey;
+        revokeUserWord: SubcommandKey;
+        revokeUserName: PositionalKey;
+        pruneWord: SubcommandKey;
+        pruneDays: PositionalKey;
+        relevelWord: SubcommandKey;
+        queryWord: SubcommandKey;
+        queryText: PositionalKey;
+        queryLimit: WholeKey;
+        querySince: TextKey;
+        doctorWord: SubcommandKey;
+    end;
+
+    record Declared: Linear is
+        root: Command;
+        keys: Keys;
+    end;
+
+    -- A subcommand with one positional argument.
+    generic [R: Region]
+    function withOne(root: &![Command, R], name: Span[Nat8, Static], about: Span[Nat8, Static], argument: Span[Nat8, Static],
+                     help: Span[Nat8, Static], needed: Bool): OneKeys is
+        var sub: Command := makeCommand(name, about);
+        let value: PositionalKey := addPositional(&!sub, argument, help, needed, false);
+        let word: SubcommandKey := addSubcommand(&~root, sub);
+        return OneKeys(word => word, value => value);
+    end;
+
+    record OneKeys: Free is
+        word: SubcommandKey;
+        value: PositionalKey;
+    end;
+
+    function declared(): Declared is
+        var root: Command := makeCommand("roxie", "ROXIE, the Ranked Objects eXtended Index Engine: the collector of the logs of a handful of hosts, and its agent.");
+        setVersion(&!root, versionNumber());
+        setCopyright(&!root, notice);
+        setFullVersion(&!root, fullVersion(versionNumber(), notice));
+        setInfo(&!root, info(banner, "Ranked Objects eXtended Index Engine", "roxie", versionNumber(), ""));
+        let verbose: FlagKey := addVerbose(&!root, "Say more: roxie query says how many lines it found in all.");
+        let json: FlagKey := addJson(&!root);
+        let sandbox: FlagKey := addSandbox(&!root);
+        let socket: PathKey := addSocket(&!root);
+        addCompletion(&!root);
+        addManual(&!root, manual_date);
+        let serve_keys: OneKeys := withOne(&!root, "serve", "The collector, a FastCGI responder on SOCKET, or without it on the socket of --socket, ROXIE_SOCKET or /run/roxie/roxie.sock.",
+                                          "SOCKET", "An absolute path of at most 100 bytes.", false);
+        let agent_keys: OneKeys := withOne(&!root, "agent", "The agent: a round every few seconds until SIGTERM.", "CONFIG", "The agent's configuration.", true);
+        let once_keys: OneKeys := withOne(&!root, "agent-once", "One round of the agent.", "CONFIG", "The agent's configuration.", true);
+        let token_keys: OneKeys := withOne(&!root, "token", "A token for the agent of HOST, shown once.", "HOST", "The host name of the agent.", true);
+        let revoke_keys: OneKeys := withOne(&!root, "revoke", "Revokes the tokens of HOST.", "HOST", "The host name of the agent.", true);
+        let reader_keys: OneKeys := withOne(&!root, "reader", "A token for the reader NAME, which may query and nothing else, shown once.",
+                                           "NAME", "1 to 56 bytes of a to z, 0 to 9 and hyphen.", true);
+        let revoke_reader_keys: OneKeys := withOne(&!root, "revoke-reader", "Revokes the tokens of the reader NAME.", "NAME", "The name of the reader.", true);
+        var allow_command_line: Command := makeCommand("allow", "The account SUB of RAMBO signs in as the user NAME.");
+        let allow_name: PositionalKey := addPositional(&!allow_command_line, "NAME", "The user of the pages.", true, false);
+        let allow_sub: PositionalKey := addPositional(&!allow_command_line, "SUB", "The account at RAMBO, its sub.", true, false);
+        let allow_word: SubcommandKey := addSubcommand(&!root, allow_command_line);
+        let revoke_user_keys: OneKeys := withOne(&!root, "revoke-user", "No account of RAMBO signs in as NAME any more.", "NAME", "The user of the pages.", true);
+        let prune_keys: OneKeys := withOne(&!root, "prune", "Takes lines and samples older than DAYS days out of the store.", "DAYS", "1 to 36500.", true);
+        var relevel_command_line: Command := makeCommand("relevel", "Gives every line the level of its text again.");
+        let relevel_word: SubcommandKey := addSubcommand(&!root, relevel_command_line);
+        var query_command_line: Command := makeCommand("query", "The lines QUERY finds in the store of the working directory, newest first (docs/syntax.md).");
+        let query_text: PositionalKey := addPositional(&!query_command_line, "QUERY", "A query of docs/syntax.md; its words are joined by spaces.", true, true);
+        let query_limit: WholeKey := addWhole(&!query_command_line, option("limit", 'n', "At most this many lines, 1 to 100."), 1, 100, "20");
+        let query_since: TextKey := addCommandText(&!query_command_line, option("since", 0, "Only lines since: N and s, m, h, d or w, a day YYYY-MM-DD, or seconds."), "");
+        let query_word: SubcommandKey := addSubcommand(&!root, query_command_line);
+        var doctor_command_line: Command := makeCommand("doctor", "Checks the files of the collector in the working directory and its socket, and says how to set right what is missing.");
+        let doctor_word: SubcommandKey := addSubcommand(&!root, doctor_command_line);
+        let keys: Keys := Keys(verbose => verbose, json => json, sandbox => sandbox, socket => socket,
+                               serveWord => serve_keys.word, serveSocket => serve_keys.value,
+                               agentWord => agent_keys.word, agentConfig => agent_keys.value,
+                               onceWord => once_keys.word, onceConfig => once_keys.value,
+                               tokenWord => token_keys.word, tokenHost => token_keys.value,
+                               revokeWord => revoke_keys.word, revokeHost => revoke_keys.value,
+                               readerWord => reader_keys.word, readerName => reader_keys.value,
+                               revokeReaderWord => revoke_reader_keys.word, revokeReaderName => revoke_reader_keys.value,
+                               allowWord => allow_word, allowName => allow_name, allowSub => allow_sub,
+                               revokeUserWord => revoke_user_keys.word, revokeUserName => revoke_user_keys.value,
+                               pruneWord => prune_keys.word, pruneDays => prune_keys.value,
+                               relevelWord => relevel_word,
+                               queryWord => query_word, queryText => query_text, queryLimit => query_limit, querySince => query_since,
+                               doctorWord => doctor_word);
+        return Declared(root => root, keys => keys);
+    end;
+
+    -- text to the standard error, nothing for none.
+    generic [R: Region, T: Region]
+    function toError(power: &![RootCapability, R], text: Span[Nat8, T]): Unit is
+        if spanLength(text) = 0 then
+            return nil;
+        end if;
+        var terminal: TerminalCapability := acquireTerminal(&~power);
+        var stream: StandardError := acquireError(&!terminal);
+        let wrote: Bool := writeErrorText(&!stream, text);
+        releaseError(stream);
+        releaseTerminal(terminal);
+        return nil;
+    end;
+
+    -- The socket of the collector: --socket, ROXIE_SOCKET or the one of
+    -- Standard.Paths, /run/roxie/roxie.sock on Linux.
+    generic [R: Region]
+    function socketOf(m: &[Matches, R], keys: Keys): Option[String] is
+        case pathOf(m, keys.socket) of
+            when Some(value as given: &[String, R]) do
+                let none: Option[Span[Nat8, Static]] := None();
+                return choosePath("roxie", Service(), SocketFile(), Some(value => asSpan(given)), none);
+            when None do
+                let no_flag: Option[Span[Nat8, Static]] := None();
+                let none: Option[Span[Nat8, Static]] := None();
+                return choosePath("roxie", Service(), SocketFile(), no_flag, none);
+        end case;
+    end;
+
+    generic [P: Region, R: Region]
+    function serveOn(power: &![RootCapability, P], path: Span[Nat8, R]): ExitCode is
+        if not isSocketPath(path) then
+            toError(&~power, "roxie: refused: SOCKET is an absolute path of at most 100 bytes\n");
+            return ExitFailure();
+        end if;
+        return runServer(path);
+    end;
+
+    -- The words of QUERY joined by spaces.
+    generic [R: Region]
+    function queryOf(m: &[Matches, R], keys: Keys): String is
+        var out: StringBuilder := makeStringBuilder();
+        let count: Index := positionalCount(m, keys.queryText);
+        var i: Index := 0;
+        while i < count do
+            case positionalAt(m, keys.queryText, i) of
+                when Some(value as word: &[String, R]) do
+                    if i > 0 then
+                        writeString(&!out, " ");
+                    end if;
+                    writeString(&!out, asSpan(word));
+                when None do
+                    skip;
+            end case;
+            i := i + 1;
+        end while;
+        return finalize(out);
+    end;
+
+    -- The answer of Roxie.Find in db, which is closed after it.  The
+    -- command writes its slow parts to standard error, the terminal's log.
+    generic [Q: Region, S: Region, L: Region]
+    function queryIn(db: Database[Writing], text: Span[Nat8, Q], since: Span[Nat8, S], seconds: Int64, limit: Int64, json: Bool,
+                     verbose: Bool, log: &![Log, L]): Answer is
+        var store: Database[Writing] := db;
+        let answer: Answer := answerQuery(&!store, text, since, seconds, limit, json, verbose, versionNumber(), &~log);
+        closeDatabase(store);
+        return answer;
+    end;
+
+    -- roxie query: the answer of Roxie.Find, its status the exit status.
+    generic [P: Region, R: Region]
+    function queryCommand(power: &![RootCapability, P], m: &[Matches, R], keys: Keys): ExitCode is
+        let json: Bool := flagCount(m, keys.json) > 0;
+        let verbose: Bool := flagCount(m, keys.verbose) > 0;
+        var limit: Int64 := defaultShown();
+        case wholeOf(m, keys.queryLimit) of
+            when Some(value as given: Int64) do
+                limit := given;
+            when None do
+                skip;
+        end case;
+        let text: String := queryOf(m, keys);
+        var since: String := fromSpan("");
+        case textOf(m, keys.querySince) of
+            when Some(value as given: &[String, R]) do
+                destroyString(since);
+                since := fromSpan(asSpan(given));
+            when None do
+                skip;
+        end case;
+        let seconds: Int64 := now();
+        var status: Int32 := 4;
+        var terminal: TerminalCapability := acquireTerminal(&~power);
+        var stream: StandardError := acquireError(&!terminal);
+        var log: Log := logToError(stream, Warning(), TextLines());
+        case openStore() of
+            when Right(right as opened: Database[Writing]) do
+                let { status as s: Int32, out as out: String, err as err: String } := queryIn(opened, asSpan(&text), asSpan(&since), seconds, limit,
+                                                                                              json, verbose, &!log);
+                print(asSpan(&out));
+                toError(&~power, asSpan(&err));
+                destroyString(out);
+                destroyString(err);
+                status := s;
+            when Left(left as error: DbError) do
+                let { status as s: Int32, out as out: String, err as err: String } := storageAnswer(asSpan(&text), json, versionNumber());
+                print(asSpan(&out));
+                toError(&~power, asSpan(&err));
+                destroyString(out);
+                destroyString(err);
+                status := s;
+        end case;
+        let log_closed: Bool := closeLog(log);
+        releaseTerminal(terminal);
+        destroyString(text);
+        destroyString(since);
+        return exitWith(status);
+    end;
+
+    -- The exit of the status of an answer: 0 when the query ran,
+    -- whether it found lines (status 0) or none (1); 2 for a refused query
+    -- or --since, 3 for too many lines in the window, 4 for the store.  A
+    -- wrong command line stays 1 (Standard.Arguments).
+    function exitWith(status: Int32): ExitCode is
+        if status <= 1 then
+            return ExitSuccess();
+        end if;
+        if status = 2 then
+            return ExitStatus(status => (2 : Nat8));
+        end if;
+        if status = 3 then
+            return ExitStatus(status => (3 : Nat8));
+        end if;
+        return ExitStatus(status => (4 : Nat8));
+    end;
+
+    -- What roxie -s says: what confines the process as it runs.  The
+    -- agent applies the policy of Roxie.Confine once its configuration is
+    -- read; the other commands apply none themselves, and the
+    -- units of systemd confine them on server.
+    function sandboxText(): String is
+        var out: StringBuilder := makeStringBuilder();
+        writeString(&!out, "sandbox:     the agent confines itself once its configuration is read; the other commands by the units of systemd (deploy/*.service)\n");
+        writeString(&!out, "no new privs: ");
+        writeString(&!out, stateWord(queryNoNewPrivileges()));
+        writeString(&!out, "\nseccomp:     ");
+        writeString(&!out, stateWord(querySeccomp()));
+        writeString(&!out, "\n");
+        return finalize(out);
+    end;
+
+    function stateWord(state: Option[Bool]): Span[Nat8, Static] is
+        case state of
+            when Some(value as on: Bool) do
+                if on then
+                    return "yes";
+                end if;
+                return "no";
+            when None do
+                return "unknown on this system";
+        end case;
+    end;
+
+    generic [P: Region, R: Region, C: Region]
+    function dispatch(power: &![RootCapability, P], root: &[Command, C], m: &[Matches, R], keys: Keys): ExitCode is
+        if flagCount(m, keys.sandbox) > 0 then
+            let text: String := sandboxText();
+            print(asSpan(&text));
+            destroyString(text);
+            return ExitSuccess();
+        end if;
+        if chosen(m, keys.queryWord) then
+            return queryCommand(&~power, m, keys);
+        end if;
+        if chosen(m, keys.doctorWord) then
+            return doctorCommand(m, keys);
+        end if;
+        if chosen(m, keys.relevelWord) then
+            return relevelCommand();
+        end if;
+        if chosen(m, keys.serveWord) then
+            case positionalOf(m, keys.serveSocket) of
+                when Some(value as path: &[String, R]) do
+                    return serveOn(&~power, asSpan(path));
+                when None do
+                    skip;
+            end case;
+        end if;
+        case positionalOf(m, keys.agentConfig) of
+            when Some(value as path: &[String, R]) do
+                return agentCommand(&~power, asSpan(path), false);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.onceConfig) of
+            when Some(value as path: &[String, R]) do
+                return agentCommand(&~power, asSpan(path), true);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.tokenHost) of
+            when Some(value as host: &[String, R]) do
+                -- An agent's token is a host's; a name with an underscore is
+                -- a reader's and comes from roxie reader alone.
+                if not validHostname(asSpan(host)) then
+                    printLn("roxie: refused: the host is no host name (Wolly.Net.validHostname)");
+                    return ExitFailure();
+                end if;
+                return tokenCommand(asSpan(host), false);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.readerName) of
+            when Some(value as name: &[String, R]) do
+                return readerCommand(asSpan(name), false);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.revokeReaderName) of
+            when Some(value as name: &[String, R]) do
+                return readerCommand(asSpan(name), true);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.revokeHost) of
+            when Some(value as host: &[String, R]) do
+                return tokenCommand(asSpan(host), true);
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.revokeUserName) of
+            when Some(value as name: &[String, R]) do
+                return revokeUserCommand(asSpan(name));
+            when None do
+                skip;
+        end case;
+        case positionalOf(m, keys.pruneDays) of
+            when Some(value as days: &[String, R]) do
+                return pruneCommand(asSpan(days));
+            when None do
+                skip;
+        end case;
+        if chosen(m, keys.allowWord) then
+            case positionalOf(m, keys.allowName) of
+                when Some(value as name: &[String, R]) do
+                    case positionalOf(m, keys.allowSub) of
+                        when Some(value as sub: &[String, R]) do
+                            return allowCommand(asSpan(name), asSpan(sub));
+                        when None do
+                            skip;
+                    end case;
+                when None do
+                    skip;
+            end case;
+        end if;
+        case socketOf(m, keys) of
+            when Some(value as path: String) do
+                let code: ExitCode := serveOn(&~power, asSpan(&path));
+                destroyString(path);
+                return code;
+            when None do
+                toError(&~power, "roxie: no socket: give one with --socket or ROXIE_SOCKET\n");
+                return ExitFailure();
+        end case;
+    end;
+
+    generic [R: Region]
+    function command(power: &![RootCapability, R]): ExitCode is
+        let { root as root: Command, keys as keys: Keys } := declared();
+        let words: Buffer[String] := processArguments();
+        var code: ExitCode := ExitFailure();
+        case parse(&root, &words) of
+            when Right(right as outcome: ArgumentOutcome) do
+                case outcome of
+                    when Run(matches as m: Matches) do
+                        code := dispatch(&~power, &root, &m, keys);
+                        destroyMatches(m);
+                    when Help(text as t: String) do
+                        print(asSpan(&t));
+                        destroyString(t);
+                        code := ExitSuccess();
+                    when Version(text as t: String) do
+                        print(asSpan(&t));
+                        destroyString(t);
+                        code := ExitSuccess();
+                end case;
+            when Left(left as error: ArgumentError) do
+                let message: String := describeError(&root, &error);
+                toError(&~power, asSpan(&message));
+                destroyString(message);
+                destroyError(error);
+                code := ExitFailure();
+        end case;
+        destroyArguments(words);
+        destroyCommand(root);
+        return code;
+    end;
+
+    -- One check of roxie doctor: a regular file at path; with secret also
+    -- that nobody but its owner reads it (mode 0600 or 0400).
+    generic [R: Region]
+    function fileCheck(checkup: &![Checkup, R], name: Span[Nat8, Static], path: Span[Nat8, Static], secret: Bool,
+                       fix: Span[Nat8, Static]): Unit is
+        case statusOf(path) of
+            when FileFound(status as found: FileStatus) do
+                if not sameKind(found.kind, kind_regular) then
+                    addResult(&~checkup, name, path, false, "not a regular file", fix);
+                    return nil;
+                end if;
+                if secret and (found.mode /= 384) and (found.mode /= 256) then
+                    addResult(&~checkup, name, path, false, "others than its owner may read it", "chmod 600 the file");
+                    return nil;
+                end if;
+                addResult(&~checkup, name, path, true, "", "");
+            when FileMissing do
+                addResult(&~checkup, name, path, false, "missing", fix);
+            when FileUnreadable do
+                addResult(&~checkup, name, path, false, "not readable here", fix);
+        end case;
+        return nil;
+    end;
+
+    -- The socket check of roxie doctor: something that is no file and no
+    -- directory at path, the socket of a running collector.
+    generic [R: Region, P: Region]
+    function socketCheck(checkup: &![Checkup, R], path: Span[Nat8, P]): Unit is
+        case statusOf(path) of
+            when FileFound(status as found: FileStatus) do
+                if sameKind(found.kind, kind_other) then
+                    addResult(&~checkup, "socket", path, true, "", "");
+                else
+                    addResult(&~checkup, "socket", path, false, "no socket", "systemctl restart roxie");
+                end if;
+            when FileMissing do
+                addResult(&~checkup, "socket", path, false, "missing: the collector does not run", "systemctl start roxie");
+            when FileUnreadable do
+                addResult(&~checkup, "socket", path, false, "not readable here", "run roxie doctor as roxie or root");
+        end case;
+        return nil;
+    end;
+
+    -- roxie doctor: the files of the collector in the working directory
+    -- and its socket, as text or with --json as JSON; success when none is
+    -- missing.  It changes nothing.
+    generic [R: Region]
+    function doctorCommand(m: &[Matches, R], keys: Keys): ExitCode is
+        let install: Span[Nat8, Static] := "sudo bash install-server.sh BUNDLE SHA256 (deploy/install-server.sh)";
+        let start: Span[Nat8, Static] := "the collector makes it at its start: systemctl restart roxie";
+        -- A user tool, so the checkup looks at the user it runs as: roxie runs
+        -- as roxie (deploy/roxie.service), not as the _roxie Standard.Paths
+        -- names a service's account.
+        var checkup: Checkup := makeCheckup("roxie", UserTool());
+        fileCheck(&!checkup, "store", database_path, false, start);
+        fileCheck(&!checkup, "form key", key_path, true, start);
+        fileCheck(&!checkup, "pseudonym key", pseudonym_key_path, true, start);
+        fileCheck(&!checkup, "RAMBO settings", rambo_conf_path, false, install);
+        fileCheck(&!checkup, "RAMBO secret", rambo_secret_path, true, "sudo bash rambo-secret.sh (deploy/rambo-secret.sh)");
+        fileCheck(&!checkup, "htmx", htmx_path, false, install);
+        fileCheck(&!checkup, "known passwords", known_passwords_path, false, install);
+        case socketOf(m, keys) of
+            when Some(value as path: String) do
+                socketCheck(&!checkup, asSpan(&path));
+                destroyString(path);
+            when None do
+                addResult(&!checkup, "socket", "", false, "no socket path", "give one with --socket or ROXIE_SOCKET");
+        end case;
+        var out: StringBuilder := makeStringBuilder();
+        let missing: Index := runCheckup(&checkup, flagCount(m, keys.json) > 0, &!out);
+        destroyCheckup(checkup);
+        let text: String := finalize(out);
+        print(asSpan(&text));
+        destroyString(text);
+        if missing = 0 then
+            return ExitSuccess();
+        end if;
+        return ExitFailure();
+    end;
+
+    function main(root: RootCapability): ExitCode is
+        var power: RootCapability := root;
+        let code: ExitCode := command(&!power);
+        surrenderRoot(power);
+        return code;
+    end;
+end module body.
